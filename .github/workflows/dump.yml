@@ -19,34 +19,43 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path work, input | Out-Null
-          gh release download v1 --dir work
+          gh release download v1 --repo "${{ github.repository }}" --dir work
+          if ($LASTEXITCODE -ne 0) { Write-Error "Не удалось скачать релиз v1"; exit 1 }
           Get-ChildItem work -Filter *.zip | ForEach-Object {
             Expand-Archive -Path $_.FullName -DestinationPath work -Force
           }
           $bin = Get-ChildItem work -Recurse -File | Where-Object { $_.Name -eq "UnityFramework" -and $_.FullName -notmatch "__MACOSX" } | Sort-Object Length -Descending | Select-Object -First 1
           $meta = Get-ChildItem work -Recurse -File | Where-Object { $_.Name -eq "global-metadata.dat" -and $_.FullName -notmatch "__MACOSX" } | Sort-Object Length -Descending | Select-Object -First 1
-          if (-not $bin)  { Write-Error "UnityFramework не найден в s4files.zip"; exit 1 }
-          if (-not $meta) { Write-Error "global-metadata.dat не найден в s4files.zip"; exit 1 }
+          if (-not $bin -or -not $meta) {
+            Write-Host "Файлы внутри архива:"
+            Get-ChildItem work -Recurse -File | Select-Object FullName, Length
+            Write-Error "Не найден UnityFramework или global-metadata.dat"
+            exit 1
+          }
           Copy-Item $bin.FullName -Destination input\UnityFramework -Force
           Copy-Item $meta.FullName -Destination input\global-metadata.dat -Force
           Write-Host "OK: UnityFramework=$($bin.Length) B, metadata=$($meta.Length) B"
 
       - name: Download and run Il2CppDumper
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "GitHubActions" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest" -Headers $headers
           $asset = $rel.assets | Where-Object { $_.name -match "^Il2CppDumper-v.*\.zip$" } | Select-Object -First 1
           if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match "\.zip$" } | Select-Object -First 1 }
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile dumper.zip
           Expand-Archive -Path dumper.zip -DestinationPath dumper -Force
-          $cfgPath = "dumper\config.json"
+          $exe = Get-ChildItem dumper -Recurse -Filter "Il2CppDumper.exe" | Select-Object -First 1
+          $cfgPath = Join-Path $exe.DirectoryName "config.json"
           if (Test-Path $cfgPath) {
             $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
             $cfg.RequireAnyKey = $false
             $cfg | ConvertTo-Json | Set-Content $cfgPath
           }
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          "1" | .\dumper\Il2CppDumper.exe input\UnityFramework input\global-metadata.dat out
+          "1" | & $exe.FullName input\UnityFramework input\global-metadata.dat out
           if ((Test-Path "dump.cs") -and -not (Test-Path "out\dump.cs")) {
             Move-Item dump.cs out\dump.cs -Force
           }
