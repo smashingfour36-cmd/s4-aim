@@ -2,88 +2,161 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
-#import <stdio.h>
-#import <string.h>
+#import <mach/mach_time.h>
 #import <stdint.h>
+#import <string.h>
+#import <math.h>
+
+typedef struct { int32_t x; int32_t y; } S4Vec2Int;
 
 typedef void *(*fn_domain_get)(void);
+typedef void *(*fn_thread_attach)(void *domain);
 typedef void **(*fn_domain_get_assemblies)(void *domain, size_t *size);
 typedef void *(*fn_assembly_get_image)(void *assembly);
 typedef const char *(*fn_image_get_name)(void *image);
-typedef size_t (*fn_image_get_class_count)(void *image);
-typedef void *(*fn_image_get_class)(void *image, size_t index);
-typedef const char *(*fn_class_get_name)(void *klass);
-typedef const char *(*fn_class_get_namespace)(void *klass);
-typedef void *(*fn_class_get_parent)(void *klass);
-typedef void *(*fn_class_get_fields)(void *klass, void **iter);
-typedef const char *(*fn_field_get_name)(void *field);
-typedef size_t (*fn_field_get_offset)(void *field);
-typedef int (*fn_field_get_flags)(void *field);
-typedef void *(*fn_field_get_type)(void *field);
-typedef void *(*fn_class_get_methods)(void *klass, void **iter);
-typedef const char *(*fn_method_get_name)(void *method);
-typedef uint32_t (*fn_method_get_param_count)(void *method);
-typedef void *(*fn_method_get_param)(void *method, uint32_t index);
-typedef const char *(*fn_method_get_param_name)(void *method, uint32_t index);
-typedef void *(*fn_method_get_return_type)(void *method);
-typedef uint32_t (*fn_method_get_flags)(void *method, uint32_t *iflags);
-typedef void *(*fn_class_from_type)(void *type);
+typedef void *(*fn_class_from_name)(void *image, const char *ns, const char *name);
+typedef void *(*fn_obj_get_class)(void *obj);
+typedef void *(*fn_cls_get_method)(void *klass, const char *name, int argsCount);
+typedef void *(*fn_cls_get_field)(void *klass, const char *name);
+typedef void (*fn_field_get_value)(void *obj, void *field, void *value);
+typedef void *(*fn_runtime_invoke)(void *method, void *obj, void **params, void **exc);
+typedef void *(*fn_object_unbox)(void *obj);
 
-static void *findUnityHandle(void) {
-    if (dlsym(RTLD_DEFAULT, "il2cpp_domain_get")) return RTLD_DEFAULT;
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "UnityFramework")) {
-            void *h = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
-            if (h && dlsym(h, "il2cpp_domain_get")) return h;
+typedef struct {
+    void *h;
+    fn_domain_get domain_get;
+    fn_thread_attach thread_attach;
+    fn_domain_get_assemblies get_assemblies;
+    fn_assembly_get_image asm_image;
+    fn_image_get_name img_name;
+    fn_class_from_name cls_from_name;
+    fn_obj_get_class obj_get_class;
+    fn_cls_get_method cls_get_method;
+    fn_cls_get_field cls_get_field;
+    fn_field_get_value field_get_value;
+    fn_runtime_invoke invoke;
+    fn_object_unbox unbox;
+} IL2API;
+
+static IL2API gApi = {0};
+
+static BOOL initIL2API(void) {
+    if (gApi.domain_get) return YES;
+    void *h = dlsym(RTLD_DEFAULT, "il2cpp_domain_get") ? RTLD_DEFAULT : NULL;
+    if (!h) {
+        uint32_t cnt = _dyld_image_count();
+        for (uint32_t i = 0; i < cnt; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            if (nm && strstr(nm, "UnityFramework")) {
+                void *cand = dlopen(nm, RTLD_LAZY | RTLD_NOLOAD);
+                if (cand && dlsym(cand, "il2cpp_domain_get")) { h = cand; break; }
+            }
         }
+    }
+    if (!h) return NO;
+    gApi.h = h;
+    gApi.domain_get     = dlsym(h, "il2cpp_domain_get");
+    gApi.thread_attach  = dlsym(h, "il2cpp_thread_attach");
+    gApi.get_assemblies = dlsym(h, "il2cpp_domain_get_assemblies");
+    gApi.asm_image      = dlsym(h, "il2cpp_assembly_get_image");
+    gApi.img_name       = dlsym(h, "il2cpp_image_get_name");
+    gApi.cls_from_name  = dlsym(h, "il2cpp_class_from_name");
+    gApi.obj_get_class  = dlsym(h, "il2cpp_object_get_class");
+    gApi.cls_get_method = dlsym(h, "il2cpp_class_get_method_from_name");
+    gApi.cls_get_field  = dlsym(h, "il2cpp_class_get_field_from_name");
+    gApi.field_get_value= dlsym(h, "il2cpp_field_get_value");
+    gApi.invoke         = dlsym(h, "il2cpp_runtime_invoke");
+    gApi.unbox          = dlsym(h, "il2cpp_object_unbox");
+    return (gApi.domain_get && gApi.get_assemblies && gApi.asm_image &&
+            gApi.cls_from_name && gApi.obj_get_class && gApi.cls_get_method &&
+            gApi.invoke && gApi.unbox);
+}
+
+static void *findImage(const char *dllName) {
+    void *dom = gApi.domain_get();
+    if (!dom) return NULL;
+    size_t cnt = 0;
+    void **asms = gApi.get_assemblies(dom, &cnt);
+    for (size_t i = 0; i < cnt; i++) {
+        void *img = gApi.asm_image(asms[i]);
+        if (!img) continue;
+        const char *nm = gApi.img_name(img);
+        if (nm && strcasecmp(nm, dllName) == 0) return img;
     }
     return NULL;
 }
 
-static BOOL isSkippedAssembly(const char *name) {
-    if (!name) return YES;
-    static const char *prefixes[] = {
-        "mscorlib", "netstandard", "System", "Mono.", "Microsoft.",
-        "UnityEngine", "Unity.", "UnityEditor", "Newtonsoft", "Google",
-        "Firebase", "Facebook", "AppsFlyer", "Adjust", "IronSource",
-        "MaxSdk", "AppLovin", "Sentry", "DOTween", "TMPro", "Spine",
-        "Zenject", "UniTask", "Cysharp", "Sirenix", "Protobuf",
-        "BouncyCastle", "MessagePack", "OneSignal", "Helpshift",
-        "GameAnalytics", "Amplitude", "Crashlytics", "Vungle",
-        "AdMob", "Chartboost", "Fyber", "Tapjoy", "Pangle", "Mintegral",
-        "InMobi", "BidMachine", "Yandex", "MyTracker", "Purchasing",
-        "Cinemachine", "TextMeshPro", "I2", "Naughty", "SharpZip",
-        "Ionic", "LitJson", "websocket", "WebSocket", "BestHTTP",
-        "__Generated", NULL
-    };
-    for (int i = 0; prefixes[i]; i++) {
-        if (strncasecmp(name, prefixes[i], strlen(prefixes[i])) == 0) return YES;
-    }
-    return NO;
+static void *callM(void *obj, const char *name, int argc, void **args, BOOL *ok) {
+    if (ok) *ok = NO;
+    if (!obj) return NULL;
+    void *cls = gApi.obj_get_class(obj);
+    if (!cls) return NULL;
+    void *m = gApi.cls_get_method(cls, name, argc);
+    if (!m) return NULL;
+    void *exc = NULL;
+    void *ret = gApi.invoke(m, obj, args, &exc);
+    if (exc) return NULL;
+    if (ok) *ok = YES;
+    return ret;
 }
 
-static BOOL isSkippedNamespace(const char *ns) {
-    if (!ns || !ns[0]) return NO;
-    static const char *prefixes[] = {
-        "System", "UnityEngine", "Unity.", "Microsoft", "Mono",
-        "TMPro", "DG.Tweening", "Google", "Firebase", "Facebook",
-        "AppsFlyer", "IronSource", "MaxSdk", "Sentry", "Newtonsoft",
-        "Spine", "Zenject", "Cysharp", "BestHTTP", "LitJson", NULL
-    };
-    for (int i = 0; prefixes[i]; i++) {
-        if (strncasecmp(ns, prefixes[i], strlen(prefixes[i])) == 0) return YES;
-    }
-    return NO;
+static int32_t callInt(void *obj, const char *name) {
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? *(int32_t *)gApi.unbox(r) : 0;
 }
 
-static const char *safeTypeName(void *type, fn_class_from_type f_cft, fn_class_get_name f_cgn) {
-    if (!type || !f_cft || !f_cgn) return "?";
-    void *c = f_cft(type);
-    if (!c) return "?";
-    const char *n = f_cgn(c);
-    return n ? n : "?";
+static int16_t callInt16(void *obj, const char *name) {
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? *(int16_t *)gApi.unbox(r) : 0;
+}
+
+static BOOL callBool(void *obj, const char *name) {
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? (*(uint8_t *)gApi.unbox(r) != 0) : NO;
+}
+
+static S4Vec2Int callVec2(void *obj, const char *name) {
+    S4Vec2Int z = {0, 0};
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? *(S4Vec2Int *)gApi.unbox(r) : z;
+}
+
+static NSString *il2StrToNS(void *strObj) {
+    if (!strObj) return @"?";
+    int32_t len = *(int32_t *)((uint8_t *)strObj + 0x10);
+    if (len <= 0 || len > 128) return @"?";
+    const unichar *chars = (const unichar *)((uint8_t *)strObj + 0x14);
+    return [NSString stringWithCharacters:chars length:(NSUInteger)len];
+}
+
+static void *readFieldPtr(void *obj, const char *fname) {
+    if (!obj || !gApi.cls_get_field || !gApi.field_get_value) return NULL;
+    void *cls = gApi.obj_get_class(obj);
+    void *f = cls ? gApi.cls_get_field(cls, fname) : NULL;
+    if (!f) return NULL;
+    void *val = NULL;
+    gApi.field_get_value(obj, f, &val);
+    return val;
+}
+
+static int32_t readFieldInt32(void *obj, const char *fname) {
+    if (!obj || !gApi.cls_get_field || !gApi.field_get_value) return 0;
+    void *cls = gApi.obj_get_class(obj);
+    void *f = cls ? gApi.cls_get_field(cls, fname) : NULL;
+    if (!f) return 0;
+    int32_t val = 0;
+    gApi.field_get_value(obj, f, &val);
+    return val;
+}
+
+static double nowMs(void) {
+    static mach_timebase_info_data_t tb = {0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e6;
 }
 
 @interface S4PassView : UIView
@@ -95,20 +168,20 @@ static const char *safeTypeName(void *type, fn_class_from_type f_cft, fn_class_g
 }
 @end
 
-@interface S4RuntimeDumper : NSObject
+@interface S4LiveProbe : NSObject
 @property (nonatomic, strong) S4PassView *overlay;
-@property (nonatomic, strong) UIButton *dumpBtn;
-@property (nonatomic, strong) UILabel *statusLbl;
+@property (nonatomic, strong) UIButton *scanBtn;
+@property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UIButton *closeBtn;
 @property (nonatomic, weak) UIWindow *gameWindow;
-@property (nonatomic, copy) NSString *lastDumpPath;
 @end
 
-@implementation S4RuntimeDumper
+@implementation S4LiveProbe
 
 + (instancetype)shared {
-    static S4RuntimeDumper *inst = nil;
+    static S4LiveProbe *inst = nil;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ inst = [S4RuntimeDumper new]; });
+    dispatch_once(&once, ^{ inst = [S4LiveProbe new]; });
     return inst;
 }
 
@@ -121,193 +194,175 @@ static const char *safeTypeName(void *type, fn_class_from_type f_cft, fn_class_g
     [window addSubview:self.overlay];
 
     CGFloat w = window.bounds.size.width;
-    self.dumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.dumpBtn.frame = CGRectMake(w - 116, 56, 104, 34);
-    [self.dumpBtn setTitle:@"DUMP S4" forState:UIControlStateNormal];
-    [self.dumpBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.dumpBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    self.dumpBtn.backgroundColor = [UIColor colorWithRed:0.12 green:0.65 blue:0.28 alpha:0.95];
-    self.dumpBtn.layer.cornerRadius = 17;
-    [self.dumpBtn addTarget:self action:@selector(runDump) forControlEvents:UIControlEventTouchUpInside];
-    [self.dumpBtn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panBtn:)]];
-    [self.overlay addSubview:self.dumpBtn];
+    self.scanBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.scanBtn.frame = CGRectMake(w - 94, 56, 82, 32);
+    [self.scanBtn setTitle:@"SCAN" forState:UIControlStateNormal];
+    [self.scanBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.scanBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    self.scanBtn.backgroundColor = [UIColor colorWithRed:0.1 green:0.68 blue:0.28 alpha:0.95];
+    self.scanBtn.layer.cornerRadius = 16;
+    [self.scanBtn addTarget:self action:@selector(runProbe) forControlEvents:UIControlEventTouchUpInside];
+    [self.overlay addSubview:self.scanBtn];
 
-    self.statusLbl = [[UILabel alloc] initWithFrame:CGRectMake(w - 186, 94, 174, 24)];
-    self.statusLbl.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.82];
-    self.statusLbl.textColor = [UIColor colorWithRed:0.4 green:1.0 blue:0.55 alpha:1.0];
-    self.statusLbl.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightMedium];
-    self.statusLbl.textAlignment = NSTextAlignmentCenter;
-    self.statusLbl.layer.cornerRadius = 6;
-    self.statusLbl.clipsToBounds = YES;
-    self.statusLbl.text = @"Жми в меню игры";
-    [self.overlay addSubview:self.statusLbl];
+    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(10, 96, w - 20, 390)];
+    self.logView.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.92];
+    self.logView.textColor = [UIColor colorWithRed:0.35 green:1.0 blue:0.5 alpha:1.0];
+    self.logView.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    self.logView.editable = NO;
+    self.logView.layer.cornerRadius = 10;
+    self.logView.hidden = YES;
+    [self.overlay addSubview:self.logView];
+
+    self.closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.closeBtn.frame = CGRectMake(w - 42, 102, 26, 26);
+    [self.closeBtn setTitle:@"✕" forState:UIControlStateNormal];
+    [self.closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.closeBtn.backgroundColor = [UIColor colorWithRed:0.8 green:0.2 blue:0.2 alpha:0.9];
+    self.closeBtn.layer.cornerRadius = 13;
+    self.closeBtn.hidden = YES;
+    [self.closeBtn addTarget:self action:@selector(hideLog) forControlEvents:UIControlEventTouchUpInside];
+    [self.overlay addSubview:self.closeBtn];
 }
 
-- (void)panBtn:(UIPanGestureRecognizer *)g {
-    CGPoint p = [g locationInView:self.overlay];
-    self.dumpBtn.center = p;
-    self.statusLbl.center = CGPointMake(p.x, p.y + 32);
+- (void)hideLog {
+    self.logView.hidden = YES;
+    self.closeBtn.hidden = YES;
 }
 
-- (void)shareFileAtPath:(NSString *)path {
-    NSURL *url = [NSURL fileURLWithPath:path];
-    UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-    avc.popoverPresentationController.sourceView = self.dumpBtn;
-    avc.popoverPresentationController.sourceRect = self.dumpBtn.bounds;
-
-    UIViewController *vc = self.gameWindow.rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    if (vc) [vc presentViewController:avc animated:YES completion:nil];
-}
-
-- (void)runDump {
-    if (self.lastDumpPath && [[NSFileManager defaultManager] fileExistsAtPath:self.lastDumpPath]) {
-        [self shareFileAtPath:self.lastDumpPath];
+- (void)runProbe {
+    NSMutableString *out = [NSMutableString string];
+    if (!initIL2API()) {
+        [out appendString:@"ERR: IL2CPP API not found\n"];
+        [self showLog:out];
         return;
     }
 
-    void *h = findUnityHandle();
-    if (!h) {
-        self.statusLbl.text = @"UnityFramework не найден";
+    void *dom = gApi.domain_get();
+    if (dom && gApi.thread_attach) gApi.thread_attach(dom);
+
+    void *coreImg = findImage("Geewa.Playground.PoolTheFlag.FSM.CoreGame.dll");
+    if (!coreImg) {
+        [out appendString:@"ERR: FSM.CoreGame.dll not found\n"];
+        [self showLog:out];
         return;
     }
 
-    fn_domain_get            f_domain_get     = dlsym(h, "il2cpp_domain_get");
-    fn_domain_get_assemblies f_get_assemblies = dlsym(h, "il2cpp_domain_get_assemblies");
-    fn_assembly_get_image    f_asm_image      = dlsym(h, "il2cpp_assembly_get_image");
-    fn_image_get_name        f_img_name       = dlsym(h, "il2cpp_image_get_name");
-    fn_image_get_class_count f_img_cls_cnt    = dlsym(h, "il2cpp_image_get_class_count");
-    fn_image_get_class       f_img_cls        = dlsym(h, "il2cpp_image_get_class");
-    fn_class_get_name        f_cls_name       = dlsym(h, "il2cpp_class_get_name");
-    fn_class_get_namespace   f_cls_ns         = dlsym(h, "il2cpp_class_get_namespace");
-    fn_class_get_parent      f_cls_parent     = dlsym(h, "il2cpp_class_get_parent");
-    fn_class_get_fields      f_cls_fields     = dlsym(h, "il2cpp_class_get_fields");
-    fn_field_get_name        f_fld_name       = dlsym(h, "il2cpp_field_get_name");
-    fn_field_get_offset      f_fld_offset     = dlsym(h, "il2cpp_field_get_offset");
-    fn_field_get_flags       f_fld_flags      = dlsym(h, "il2cpp_field_get_flags");
-    fn_field_get_type        f_fld_type       = dlsym(h, "il2cpp_field_get_type");
-    fn_class_get_methods     f_cls_methods    = dlsym(h, "il2cpp_class_get_methods");
-    fn_method_get_name       f_mth_name       = dlsym(h, "il2cpp_method_get_name");
-    fn_method_get_param_count f_mth_pcnt      = dlsym(h, "il2cpp_method_get_param_count");
-    fn_method_get_param      f_mth_param      = dlsym(h, "il2cpp_method_get_param");
-    fn_method_get_param_name f_mth_pname      = dlsym(h, "il2cpp_method_get_param_name");
-    fn_method_get_return_type f_mth_ret       = dlsym(h, "il2cpp_method_get_return_type");
-    fn_method_get_flags      f_mth_flags      = dlsym(h, "il2cpp_method_get_flags");
-    fn_class_from_type       f_cls_from_type  = dlsym(h, "il2cpp_class_from_type");
-
-    if (!f_domain_get || !f_get_assemblies || !f_asm_image || !f_img_cls_cnt || !f_img_cls) {
-        self.statusLbl.text = @"Нет IL2CPP API";
+    void *coreCls = gApi.cls_from_name(coreImg, "Geewa.Playground.PoolTheFlag.FSM.CoreGame.Impl", "CoreImplementation");
+    void *getEngM = coreCls ? gApi.cls_get_method(coreCls, "get_Engine", 0) : NULL;
+    if (!getEngM) {
+        [out appendString:@"ERR: CoreImplementation.get_Engine not found\n"];
+        [self showLog:out];
         return;
     }
 
-    void *domain = f_domain_get();
-    if (!domain) {
-        self.statusLbl.text = @"Domain = NULL";
+    void *exc = NULL;
+    void *engine = gApi.invoke(getEngM, NULL, NULL, &exc);
+    if (exc || !engine) {
+        [out appendFormat:@"Engine=NULL (зайди в матч и жми SCAN)\n"];
+        [self showLog:out];
         return;
     }
 
-    size_t asmCount = 0;
-    void **asms = f_get_assemblies(domain, &asmCount);
-    if (!asms || asmCount == 0) {
-        self.statusLbl.text = @"0 сборок";
-        return;
+    int16_t ownerIdx = callInt16(engine, "get_OwnerIndex");
+    BOOL isMyTurn = callBool(engine, "get_IsOwnerOnTurn");
+    int32_t powerCoef = readFieldInt32(engine, "powerCoef");
+    void *unitOnTurn = callM(engine, "get_UnitOnTurn", 0, NULL, NULL);
+    int16_t activeUIdx = unitOnTurn ? callInt16(unitOnTurn, "get_UnitIndex") : -1;
+    NSString *activeKey = unitOnTurn ? il2StrToNS(callM(unitOnTurn, "get_Key", 0, NULL, NULL)) : @"none";
+
+    [out appendFormat:@"ENGINE OK! owner=%d myTurn=%d pCoef=%d\n", ownerIdx, isMyTurn, powerCoef];
+    [out appendFormat:@"ACTIVE: #%d %@\n", activeUIdx, activeKey];
+
+    void *turnState = readFieldPtr(engine, "turnState");
+    void *physics = readFieldPtr(engine, "physics");
+    void *scene = physics ? readFieldPtr(physics, "scene") : NULL;
+    [out appendFormat:@"turnState=%p scene=%p\n", turnState, scene];
+
+    int32_t uCount = turnState ? callInt(turnState, "get_MatchUnitCount") : 0;
+    [out appendFormat:@"--- UNITS (%d) ---\n", uCount];
+
+    int32_t activeActorID = -1;
+    for (int32_t i = 0; i < uCount && i < 20; i++) {
+        void *arg[1] = { &i };
+        void *u = callM(turnState, "GetUnitAt", 1, arg, NULL);
+        if (!u) continue;
+        int16_t pid = callInt16(u, "get_PlayerIndex");
+        int16_t uid = callInt16(u, "get_UnitIndex");
+        NSString *key = il2StrToNS(callM(u, "get_Key", 0, NULL, NULL));
+        int32_t hp = callInt(u, "get_Health");
+        int32_t maxHp = callInt(u, "get_TotalHealth");
+        int32_t dmg = callInt(u, "get_Damage");
+        int32_t mass = callInt(u, "get_Mass");
+        int32_t diam = callInt(u, "get_Diameter");
+        int32_t pwr = callInt(u, "get_Power");
+        BOOL alive = callBool(u, "get_IsAlive");
+        S4Vec2Int pos = callVec2(u, "get_Position");
+
+        int32_t uid32 = uid;
+        void *aArg[1] = { &uid32 };
+        void *actor = callM(turnState, "GetUnitActor", 1, aArg, NULL);
+        int32_t aid = actor ? callInt(actor, "get_ID") : -1;
+        if (uid == activeUIdx) activeActorID = aid;
+
+        [out appendFormat:@"#%d P%d %@ %s HP:%d/%d D:%d M:%d R:%d Pw:%d (%d,%d) a:%d\n",
+            uid, pid, key, alive ? "OK" : "X", hp, maxHp, dmg, mass, diam/2, pwr, pos.x, pos.y, aid];
     }
 
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *outPath = [docs stringByAppendingPathComponent:@"s4_dump.txt"];
-    FILE *fp = fopen(outPath.UTF8String, "w");
-    if (!fp) {
-        self.statusLbl.text = @"Ошибка файла";
-        return;
-    }
+    // Тест TransformForce + клонирования сцены + 120 шагов родной физики
+    if (scene && unitOnTurn && activeActorID >= 0) {
+        S4Vec2Int rawF = { 0, 10000 };
+        void *tfArgs[2] = { &rawF, unitOnTurn };
+        BOOL tfOk = NO;
+        void *tfRet = callM(engine, "TransformForce", 2, tfArgs, &tfOk);
+        S4Vec2Int tf = (tfOk && tfRet) ? *(S4Vec2Int *)gApi.unbox(tfRet) : rawF;
+        [out appendFormat:@"\nTransformForce(0,10000) -> (%d,%d) ok=%d\n", tf.x, tf.y, tfOk];
 
-    fprintf(fp, "=== ALL ASSEMBLIES (%zu) ===\n", asmCount);
-    for (size_t i = 0; i < asmCount; i++) {
-        void *img = f_asm_image(asms[i]);
-        if (!img) continue;
-        const char *iname = f_img_name ? f_img_name(img) : "?";
-        size_t ccnt = f_img_cls_cnt(img);
-        fprintf(fp, "  [%zu] %s (%zu classes)%s\n", i, iname ? iname : "?", ccnt,
-                isSkippedAssembly(iname) ? " [SKIP]" : " [DUMP]");
-    }
-    fprintf(fp, "\n");
+        double t0 = nowMs();
+        void *cloned = callM(scene, "Clone", 0, NULL, NULL);
+        double tClone = nowMs() - t0;
 
-    int dumpedClasses = 0;
-    for (size_t i = 0; i < asmCount; i++) {
-        void *img = f_asm_image(asms[i]);
-        if (!img) continue;
-        const char *iname = f_img_name ? f_img_name(img) : "?";
-        if (isSkippedAssembly(iname)) continue;
+        if (cloned) {
+            void *idArg[1] = { &activeActorID };
+            void *ball = callM(cloned, "GetActor", 1, idArg, NULL);
+            if (ball) {
+                S4Vec2Int p0 = callVec2(ball, "get_Position");
+                S4Vec2Int vel = (tf.x != 0 || tf.y != 0) ? tf : (S4Vec2Int){ 0, 40000 };
+                void *vArg[1] = { &vel };
+                BOOL svOk = NO;
+                callM(ball, "set_Velocity", 1, vArg, &svOk);
+                // На всякий случай сбрасываем isSleeping (+0x7C)
+                *(uint8_t *)((uint8_t *)ball + 0x7C) = 0;
 
-        size_t ccnt = f_img_cls_cnt(img);
-        fprintf(fp, "================ ASSEMBLY: %s (%zu) ================\n", iname, ccnt);
-
-        for (size_t ci = 0; ci < ccnt; ci++) {
-            void *klass = f_img_cls(img, ci);
-            if (!klass) continue;
-            const char *cname = f_cls_name ? f_cls_name(klass) : NULL;
-            if (!cname || cname[0] == '<') continue;
-            const char *ns = f_cls_ns ? f_cls_ns(klass) : "";
-            if (isSkippedNamespace(ns)) continue;
-
-            void *parent = f_cls_parent ? f_cls_parent(klass) : NULL;
-            const char *pname = (parent && f_cls_name) ? f_cls_name(parent) : NULL;
-
-            if (ns && ns[0]) fprintf(fp, "\nclass %s.%s", ns, cname);
-            else             fprintf(fp, "\nclass %s", cname);
-            if (pname && strcmp(pname, "Object") != 0) fprintf(fp, " : %s", pname);
-            fprintf(fp, "\n{\n");
-
-            if (f_cls_fields && f_fld_name && f_fld_offset) {
-                void *iter = NULL;
-                void *fld = NULL;
-                while ((fld = f_cls_fields(klass, &iter)) != NULL) {
-                    const char *fn = f_fld_name(fld);
-                    if (!fn) continue;
-                    int flg = f_fld_flags ? f_fld_flags(fld) : 0;
-                    int isStatic = (flg & 0x0010) != 0;
-                    size_t off = f_fld_offset(fld);
-                    const char *ft = safeTypeName(f_fld_type ? f_fld_type(fld) : NULL, f_cls_from_type, f_cls_name);
-                    fprintf(fp, "  %s%s %s; // 0x%zX\n", isStatic ? "static " : "", ft, fn, off);
+                int32_t fps = 60; uint8_t b0 = 0, b1 = 0;
+                void *stArgs[3] = { &fps, &b0, &b1 };
+                int totalEv = 0;
+                double tSim0 = nowMs();
+                for (int s = 0; s < 120; s++) {
+                    callM(cloned, "Step", 3, stArgs, NULL);
+                    void *evList = callM(cloned, "GetLastEvents", 0, NULL, NULL);
+                    if (evList) totalEv += callInt(evList, "get_Count");
+                    callM(cloned, "ClearLastEvents", 0, NULL, NULL);
                 }
+                double tSim = nowMs() - tSim0;
+                S4Vec2Int p1 = callVec2(ball, "get_Position");
+                [out appendFormat:@"CLONE OK! clone=%.2fms sim120=%.2fms sv=%d\n", tClone, tSim, svOk];
+                [out appendFormat:@"BALL (%d,%d) -> (%d,%d) ev=%d\n", p0.x, p0.y, p1.x, p1.y, totalEv];
+            } else {
+                [out appendString:@"ERR: cloned.GetActor returned NULL\n"];
             }
-
-            if (f_cls_methods && f_mth_name) {
-                void *iter = NULL;
-                void *mth = NULL;
-                while ((mth = f_cls_methods(klass, &iter)) != NULL) {
-                    const char *mn = f_mth_name(mth);
-                    if (!mn || mn[0] == '<') continue;
-                    uint32_t iflags = 0;
-                    uint32_t mflg = f_mth_flags ? f_mth_flags(mth, &iflags) : 0;
-                    int isStatic = (mflg & 0x0010) != 0;
-                    const char *rt = safeTypeName(f_mth_ret ? f_mth_ret(mth) : NULL, f_cls_from_type, f_cls_name);
-                    uint32_t pcnt = f_mth_pcnt ? f_mth_pcnt(mth) : 0;
-
-                    fprintf(fp, "  %s%s %s(", isStatic ? "static " : "", rt, mn);
-                    for (uint32_t p = 0; p < pcnt; p++) {
-                        const char *pt = safeTypeName(f_mth_param ? f_mth_param(mth, p) : NULL, f_cls_from_type, f_cls_name);
-                        const char *pn = f_mth_pname ? f_mth_pname(mth, p) : NULL;
-                        if (p > 0) fprintf(fp, ", ");
-                        if (pn && pn[0]) fprintf(fp, "%s %s", pt, pn);
-                        else             fprintf(fp, "%s", pt);
-                    }
-                    fprintf(fp, ");\n");
-                }
-            }
-
-            fprintf(fp, "}\n");
-            dumpedClasses++;
+            callM(cloned, "Destroy", 0, NULL, NULL);
+        } else {
+            [out appendString:@"ERR: scene.Clone() returned NULL\n"];
         }
     }
 
-    long bytes = ftell(fp);
-    fclose(fp);
+    [self showLog:out];
+}
 
-    self.lastDumpPath = outPath;
-    self.statusLbl.text = [NSString stringWithFormat:@"OK: %d кл (%.1f МБ)", dumpedClasses, (double)bytes / (1024.0 * 1024.0)];
-    [self.dumpBtn setTitle:@"ОТПРАВИТЬ" forState:UIControlStateNormal];
-    [self shareFileAtPath:outPath];
+- (void)showLog:(NSString *)text {
+    self.logView.text = text;
+    self.logView.hidden = NO;
+    self.closeBtn.hidden = NO;
 }
 
 @end
@@ -324,14 +379,11 @@ static UIWindow *getActiveWindow(void) {
 }
 
 __attribute__((constructor))
-static void initS4Dumper(void) {
+static void initS4Probe(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
             UIWindow *w = getActiveWindow();
-            if (w) {
-                [[S4RuntimeDumper shared] attachToWindow:w];
-                [timer invalidate];
-            }
+            if (w) { [[S4LiveProbe shared] attachToWindow:w]; [timer invalidate]; }
         }];
     });
 }
