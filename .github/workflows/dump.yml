@@ -13,6 +13,12 @@ jobs:
   dump:
     runs-on: windows-latest
     steps:
+      - name: Setup .NET 6
+        uses: actions/setup-dotnet@v4
+        continue-on-error: true
+        with:
+          dotnet-version: '6.0.x'
+
       - name: Download files from Release v1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -39,6 +45,7 @@ jobs:
       - name: Download and run Il2CppDumper
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOTNET_ROLL_FORWARD: Major
         shell: pwsh
         run: |
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "GitHubActions" }
