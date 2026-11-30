@@ -274,7 +274,6 @@ static BOOL keyHas(const char *key, const char *sub) {
     return strcasestr(key, sub) != NULL;
 }
 
-// Чтение живого TurnAimInput.force прямо из MatchTableView / rMatchControlls (для 100% точности свайпа)
 static BOOL readLiveAimForce(S4Vec2Int *outForce) {
     if (!outForce || !gApi.m_findObjByType || !gApi.cls_get_type || !gApi.type_get_object) return NO;
     void *classes[2] = { gApi.c_rMatchControlls, gApi.c_matchTableView };
@@ -411,7 +410,6 @@ typedef struct {
     S4Vec2Int path[MAX_PATH_PTS];
 } S4MoveResult;
 
-// Проекция координат физики -> экран UIWindow через Unity Camera
 typedef struct {
     void *cam;
     float unitScale;
@@ -499,7 +497,7 @@ static CGPoint physToScreen(S4Proj p, S4Vec2Int pos) {
     return CGPointMake((CGFloat)(nx * p.winW), (CGFloat)(ny * p.winH));
 }
 
-// ================= НАТИВНЫЙ СИМУЛЯТОР (БЕЗ ПЕРЕПОЛНЕНИЯ ID) =================
+// ================= НАТИВНЫЙ СИМУЛЯТОР =================
 typedef struct {
     void *engine;
     void *world;
@@ -520,7 +518,6 @@ typedef struct {
     double arenaHalfH;
     int32_t maxForceInput;
 
-    // Кэш методов
     void *m_transformForce;
     void *m_worldSceneAdd;
     void *m_worldSceneRemove;
@@ -545,7 +542,6 @@ typedef struct {
     void *shotSpin;
 } S4SimCtx;
 
-// Поиск юнита без ограничения [256]: сначала по actorID, затем по externalID
 static inline int findUnitByActor(const S4SimCtx *ctx, int32_t aid, uint8_t extId) {
     if (aid >= 0) {
         for (int i = 0; i < ctx->unitCount; i++) {
@@ -700,7 +696,6 @@ typedef struct {
     BOOL allyComboMask[MAX_UNITS];
 } S4EvalOut;
 
-// Единый обработчик столкновений: ПОЛНЫЙ УРОН ОТ СОЮЗНИКОВ + СПОСОБНОСТИ ВСЕХ 75+ ГЕРОЕВ
 static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
                                  double *simHp, int *hitsTaken, int *hitsDealtByUnit,
                                  int wallBounces, BOOL *treantBuffed, BOOL *allyTouched,
@@ -709,7 +704,6 @@ static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
     const S4UnitInfo *A = &ctx->units[u1];
     const S4UnitInfo *B = &ctx->units[u2];
 
-    // 1. Столкновение с объектом арены (шипы / огонь / лава / пушка / столбы)
     if (A->isShared || B->isShared) {
         int otherIdx = A->isShared ? u2 : u1;
         const S4UnitInfo *oth = &ctx->units[otherIdx];
@@ -720,13 +714,11 @@ static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
             eo->hitMask[otherIdx] = YES;
             *bonusScore += 48.0;
         } else if (oth->isAlly) {
-            *bonusScore -= 22.0; // Не подставляем своих в ловушки
+            *bonusScore -= 22.0;
         }
         return;
     }
 
-    // 2. Любой НАШ герой (активный ИЛИ союзник!) столкнулся с ВРАГОМ
-    //    В Smashing Four союзник наносит полный урон и когда его толкнули во врага, и когда врага толкнули в него!
     if ((A->isAlly && B->isEnemy) || (B->isAlly && A->isEnemy)) {
         int attIdx = A->isAlly ? u1 : u2;
         int defIdx = A->isAlly ? u2 : u1;
@@ -740,7 +732,6 @@ static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
         hitsDealtByUnit[attIdx]++;
         int hNum = hitsDealtByUnit[attIdx];
 
-        // Спецмеханики атакующего (работают и на активном, и на толкнутом союзнике!)
         if (att->flags & HFLAG_BARBARIAN) {
             dmg *= (1.0 + 0.42 * (double)(hNum - 1));
         }
@@ -751,7 +742,7 @@ static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
             dmg *= (1.0 + 0.35 * (double)wallBounces);
         }
         if (!isActiveAtt && (att->flags & HFLAG_ASSASSIN)) {
-            dmg *= 2.15; // Ассасин на чужом ходу бьёт смертельно!
+            dmg *= 2.15;
             *bonusScore += 35.0;
         }
         if (att->flags & HFLAG_GENIE) {
@@ -767,10 +758,9 @@ static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
             dmg *= 1.32;
         }
         if (isActiveAtt && *treantBuffed) {
-            dmg *= 1.65; // Баф Трента за касание на этом ходу!
+            dmg *= 1.65;
         }
 
-        // Щит вражеского Рыцаря режет 1-й удар по нему на этом ходу вдвое
         if ((def->flags & HFLAG_KNIGHT_SHLD) && hitsTaken[defIdx] == 0) {
             dmg *= 0.50;
         }
@@ -782,7 +772,7 @@ static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
         if (!isActiveAtt) {
             eo->allyComboHits++;
             eo->allyComboMask[attIdx] = YES;
-            *bonusScore += 18.0; // Поощряем умные комбо через союзников (пинбол / подталкивание)
+            *bonusScore += 18.0;
         } else if (!*hasFirstEnemyHit) {
             *hasFirstEnemyHit = YES;
             *firstHitEnemyIdx = defIdx;
@@ -793,7 +783,6 @@ static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
         return;
     }
 
-    // 3. Касание между НАШИМИ героями (Трент, хилеры, баферы, зарядка Ракетчика)
     if (A->isAlly && B->isAlly) {
         int otherAlly = (u1 == ctx->activeIdx) ? u2 : ((u2 == ctx->activeIdx) ? u1 : -1);
         if (otherAlly >= 0) {
@@ -832,7 +821,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
         if (tfOk && r) tf = *(S4Vec2Int *)gApi.unbox(r);
     }
 
-    // Берём либо переиспользуемый клон (сброшенный через UpdateSimulationClone), либо свежий клон
     BOOL ok = NO;
     void *cloned = NULL;
     int32_t cloneID = -1;
@@ -870,7 +858,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
     int firstHitEnemyIdx = -1;
     double bonusScore = 0.0;
 
-    // === ЗАПУСК РОДНОГО World.RunSimulation ===
     BOOL ranNative = NO;
     void *sd = NULL;
 
@@ -934,7 +921,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
             eo.travelDist = extractPathFromShotData(ctx, sd, outPath, outPathLen);
         }
     } else {
-        // Резервный пошаговый прогон (если RunSimulation недоступен)
         if (ctx->m_worldShoot && ctx->shotData) {
             *(int32_t *)((uint8_t *)ctx->shotDir  + 0x10) = tf.x;
             *(int32_t *)((uint8_t *)ctx->shotDir  + 0x14) = tf.y;
@@ -1009,7 +995,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
         if (outPathLen) *outPathLen = pLen;
     }
 
-    // Финальные позиции героев после удара (для AoE, сплеша и позиционной защиты!)
     S4Vec2Int endPos[MAX_UNITS];
     for (int i = 0; i < ctx->unitCount; i++) {
         endPos[i] = ctx->units[i].pos;
@@ -1028,7 +1013,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
                               (double)(endPos[ctx->activeIdx].y - actU->pos.y));
     }
 
-    // AoE конца хода (Гигант / Голем / Друид) и Сплеш / Стрелы (Орк / Маг / Стрелок / Бомбер / Дракон)
     if (actU->flags & HFLAG_GIANT_AOE) {
         S4Vec2Int myEnd = endPos[ctx->activeIdx];
         for (int i = 0; i < ctx->unitCount; i++) {
@@ -1057,7 +1041,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
         }
     }
 
-    // Освобождаем временный клон, если не в режиме переиспользования
     if (ownsClone) {
         if (cloneID >= 0 && ctx->m_worldSceneRemove) {
             void *remArg[1] = { &cloneID };
@@ -1066,7 +1049,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
         if (ctx->m_sceneDestroy) callCached(ctx->m_sceneDestroy, cloned, NULL, NULL);
     }
 
-    // === ОЦЕНКА УРОВНЯ БОГА (ПОБЕДА > МУЛЬТИКИЛЛ > СРЫВ ХОДА ВРАГА > УРОН > ПОЗИЦИЯ) ===
     int kills = 0, totalDmg = 0, totalEnemyHits = 0;
     double score = bonusScore;
 
@@ -1089,11 +1071,9 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
                 if (ctx->units[i].flags & HFLAG_REVIVER) killVal *= 0.85;
                 score += killVal;
 
-                // Анти-оверкилл: при равных убийствах лучше потратить лишний удар на живого врага
                 double overkill = -simHp[i];
                 score -= fmin(overkill * 0.22, 40.0);
 
-                // Осторожно: взрыв Бомбера/Робота после смерти по нашим рядом стоящим союзникам
                 if (ctx->units[i].flags & HFLAG_DEATH_BOMB) {
                     for (int a = 0; a < ctx->unitCount; a++) {
                         if (ctx->units[a].isAlly && ctx->units[a].alive) {
@@ -1109,14 +1089,12 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
         }
     }
 
-    // Мгновенная победа в матче (убили ВСЕХ оставшихся врагов) — абсолютный приоритет!
     if (kills >= ctx->totalAliveEnemies && ctx->totalAliveEnemies > 0) {
         score += 50000.0;
     } else if (kills >= 2) {
         score += (double)(kills * kills) * 140.0;
     }
 
-    // Комбо-бонусы за серии ударов и отскоки от стен
     if (totalEnemyHits >= 2) {
         score += (double)(totalEnemyHits * totalEnemyHits) * ((actU->flags & HFLAG_BARBARIAN) ? 24.0 : 12.0);
     }
@@ -1124,7 +1102,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
         score += 32.0 * (double)wallBounces;
     }
 
-    // Позиционная защита: не ставим своих кучкой прямо под следующего врага (если не выиграли на этом ходу)
     if (kills < ctx->totalAliveEnemies) {
         for (int e = 0; e < ctx->unitCount; e++) {
             if (!ctx->units[e].isEnemy || !ctx->units[e].alive || simHp[e] <= 0.0 || !ctx->units[e].isNextEnemy) continue;
@@ -1140,7 +1117,6 @@ static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
         }
     }
 
-    // Жёсткий штраф за пустой ход (никого не ударили и не бафнули)
     if (totalEnemyHits == 0 && !(actU->flags & HFLAG_ALLY_BUFFER)) {
         score -= 800.0;
     }
@@ -1272,7 +1248,6 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         return res;
     }
 
-    // Кэшируем методы движка
     void *engCls = gApi.obj_get_class(engine);
     void *wldCls = gApi.obj_get_class(world);
     void *scnCls = gApi.obj_get_class(scene);
@@ -1301,7 +1276,6 @@ static S4MoveResult computeGodMove(double forceUserMult) {
 
     ctx.useRunSimulation = initReusableShotData(&ctx) && (ctx.m_worldRunSim != NULL);
 
-    // Пытаемся создать ОДИН переиспользуемый клон (ускоряет поиск в 5 раз!)
     if (ctx.m_sceneClone && ctx.m_sceneUpdateClone && ctx.m_worldSceneAdd) {
         BOOL okC = NO;
         void *rc = callCached(ctx.m_sceneClone, scene, NULL, &okC);
@@ -1319,7 +1293,6 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // Автокалибровка реальной 100% силы броска
     S4Vec2Int actP = ctx.units[ctx.activeIdx].pos;
     double centerAngle = atan2((double)(-actP.y), (double)(-actP.x));
     int32_t baseF = 10000;
@@ -1330,7 +1303,6 @@ static S4MoveResult computeGodMove(double forceUserMult) {
     int dummyLen = 0;
     S4EvalOut probe = evaluateShot(&ctx, centerAngle, 1.0, NULL, &dummyLen);
 
-    // Самопроверка переиспользования клона: сбрасывается ли позиция назад?
     if (ctx.canReuseClone && ctx.reusableClone && ctx.m_ballGetPos) {
         void *uA[1] = { scene };
         callCached(ctx.m_sceneUpdateClone, ctx.reusableClone, uA, NULL);
@@ -1355,7 +1327,6 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         ctx.useRunSimulation = NO;
         probe = evaluateShot(&ctx, centerAngle, 1.0, NULL, &dummyLen);
     }
-    // Если мы ещё не знаем реальный maxForce от свайпа — автоподбираем реалистичный 100% пробег (~5500..9000 ед.)
     if (gLearnedMaxForce == 0 && probe.travelDist > 10.0 && probe.travelDist < 3200.0) {
         int32_t savedF = ctx.maxForceInput;
         int32_t mults[3] = { 3, 6, 10 };
@@ -1369,17 +1340,16 @@ static S4MoveResult computeGodMove(double forceUserMult) {
                 bestF = ctx.maxForceInput;
                 if (bestDist >= 5500.0) break;
             } else {
-                break; // TransformForce уже упёрся в потолок скорости
+                break;
             }
         }
         ctx.maxForceInput = bestF;
     }
 
-    // === ГЕНЕРАЦИЯ БОЖЕСТВЕННЫХ КАНДИДАТОВ ===
+    // === ГЕНЕРАЦИЯ КАНДИДАТОВ ===
     double candAngles[420];
     int nCand = 0;
 
-    // 1. Прямые удары + тонкие резки по каждому врагу (двойные отскоки и рикошеты)
     const double cutsDeg[11] = { 0.0, -2.2, 2.2, -5.0, 5.0, -8.5, 8.5, -13.0, 13.0, -19.0, 19.0 };
     for (int i = 0; i < ctx.unitCount; i++) {
         if (!ctx.units[i].isEnemy || !ctx.units[i].alive) continue;
@@ -1389,11 +1359,11 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // 2. ТОЛКНУТЬ ВРАГА В СОЮЗНИКА (фантомный шар позади врага по линии Союзник -> Враг!)
+    // Толкнуть врага в союзника
     for (int e = 0; e < ctx.unitCount; e++) {
         if (!ctx.units[e].isEnemy || !ctx.units[e].alive) continue;
         double ex = (double)ctx.units[e].pos.x, ey = (double)ctx.units[e].pos.y;
-        double hitDist = (double)(ctx.units[ctx->activeIdx].radius + ctx.units[e].radius);
+        double hitDist = (double)(ctx.units[ctx.activeIdx].radius + ctx.units[e].radius);
         for (int a = 0; a < ctx.unitCount; a++) {
             if (!ctx.units[a].isAlly || !ctx.units[a].alive || a == ctx.activeIdx) continue;
             double dx = (double)ctx.units[a].pos.x - ex;
@@ -1410,13 +1380,13 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // 3. ТОЛКНУТЬ СОЮЗНИКА ВО ВРАГА (бильярдный запуск союзника строго во врага!)
+    // Толкнуть союзника во врага
     for (int a = 0; a < ctx.unitCount; a++) {
         if (!ctx.units[a].isAlly || !ctx.units[a].alive || a == ctx.activeIdx) continue;
         double ax = (double)ctx.units[a].pos.x, ay = (double)ctx.units[a].pos.y;
         double aA = atan2(ay - (double)actP.y, ax - (double)actP.x);
         addUniqueAngle(candAngles, &nCand, 420, aA);
-        double hitDist = (double)(ctx.units[ctx->activeIdx].radius + ctx.units[a].radius);
+        double hitDist = (double)(ctx.units[ctx.activeIdx].radius + ctx.units[a].radius);
         for (int e = 0; e < ctx.unitCount; e++) {
             if (!ctx.units[e].isEnemy || !ctx.units[e].alive) continue;
             double dx = (double)ctx.units[e].pos.x - ax;
@@ -1433,9 +1403,9 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // 4. РИКОШЕТЫ ОТ ВСЕХ 4 СТЕН (зеркальные отражения целей)
-    double effW = ctx.arenaHalfW - (double)ctx.units[ctx->activeIdx].radius;
-    double effH = ctx.arenaHalfH - (double)ctx.units[ctx->activeIdx].radius;
+    // Рикошеты от всех 4 стен
+    double effW = ctx.arenaHalfW - (double)ctx.units[ctx.activeIdx].radius;
+    double effH = ctx.arenaHalfH - (double)ctx.units[ctx.activeIdx].radius;
     for (int i = 0; i < ctx.unitCount; i++) {
         if (!ctx.units[i].isEnemy || !ctx.units[i].alive) continue;
         double ex = (double)ctx.units[i].pos.x, ey = (double)ctx.units[i].pos.y;
@@ -1449,7 +1419,7 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // 5. Пинбол в зазоры между парами врагов / враг+союзник
+    // Пинбол в зазоры
     for (int i = 0; i < ctx.unitCount; i++) {
         if (!ctx.units[i].isEnemy || !ctx.units[i].alive) continue;
         for (int j = 0; j < ctx.unitCount; j++) {
@@ -1460,12 +1430,12 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // 6. Полный круговой скан 360° (каждые 4° — ловит любые 2-3 стенные трикшоты!)
+    // Полный скан 360° (шаг 4°)
     for (int deg = 0; deg < 360; deg += 4) {
         addUniqueAngle(candAngles, &nCand, 420, (double)deg * M_PI / 180.0);
     }
 
-    // === ЭТАП 1: Прогон всех кандидатов ===
+    // === ЭТАП 1: Прогон кандидатов ===
     double topScores[8];
     double topAngles[8];
     for (int t = 0; t < 8; t++) { topScores[t] = -1e9; topAngles[t] = 0.0; }
@@ -1502,7 +1472,7 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // === ЭТАП 2: Точная доводка Топ-8 пиков (±3° шаг 0.6° и 3 силы броска) ===
+    // === ЭТАП 2: Точная доводка Топ-8 пиков ===
     const double powers[3] = { 1.0, 0.78, 0.56 };
     for (int t = 0; t < 8; t++) {
         if (topScores[t] <= -1e8) continue;
@@ -1523,7 +1493,7 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // === ЭТАП 3: Хирургическая микро-доводка ±0.9° (шаг 0.15°) + фильтр стабильности ===
+    // === ЭТАП 3: Микро-доводка ±0.9° (шаг 0.15°) + стабильность ===
     double microAngles[13];
     S4EvalOut microEos[13];
     int mCnt = 0;
@@ -1550,7 +1520,6 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // Гарантированный fallback: никогда не бить в пустую стену на 0°
     if (bestEo.enemyHits == 0 && bestEo.score < 5.0) {
         double bestTargetMetric = -1e9;
         for (int i = 0; i < ctx.unitCount; i++) {
@@ -1565,10 +1534,8 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         }
     }
 
-    // Финальный прогон победителя с записью точной траектории
     S4EvalOut finalEo = evaluateShot(&ctx, bestAngle, bestPower, res.path, &res.pathLen);
 
-    // Освобождаем переиспользуемый клон
     if (ctx.reusableCloneID >= 0 && ctx.m_worldSceneRemove) {
         void *remArg[1] = { &ctx.reusableCloneID };
         callCached(ctx.m_worldSceneRemove, world, remArg, NULL);
@@ -1601,7 +1568,7 @@ static S4MoveResult computeGodMove(double forceUserMult) {
     return res;
 }
 
-// ================= ЭМУЛЯЦИЯ КАСАНИЙ С ЗАМКНУТОЙ ДОВОДКОЙ (CLOSED-LOOP) =================
+// ================= ЭМУЛЯЦИЯ КАСАНИЙ И ИНТЕРФЕЙС =================
 @interface S4FakeTouch : UITouch
 @property (nonatomic, assign) CGPoint s4Loc;
 @property (nonatomic, assign) CGPoint s4Prev;
@@ -1959,13 +1926,13 @@ static IMP gOrigSendEvent = NULL;
     CGFloat minY = 135.0, maxY = b.size.height - 170.0;
     CGFloat cx = b.size.width * 0.5;
     CGFloat cy = b.size.height * 0.50;
-    __block CGFloat pull = (CGFloat)(165.0 * res.bestPower);
+    CGFloat pull = (CGFloat)(165.0 * res.bestPower);
 
     CGPoint startPt = CGPointMake(cx + (CGFloat)dx * pull * 0.45, cy + (CGFloat)dy * pull * 0.45);
     startPt.x = fmin(fmax(startPt.x, minX + 10.0), maxX - 10.0);
     startPt.y = fmin(fmax(startPt.y, minY + 10.0), maxY - 10.0);
 
-    __block CGPoint dragVec = CGPointMake((CGFloat)(-dx * pull), (CGFloat)(-dy * pull));
+    CGPoint dragVec = CGPointMake((CGFloat)(-dx * pull), (CGFloat)(-dy * pull));
 
     S4FakeTouch *t = [S4FakeTouch new];
     t.s4Win = self.gameWindow; t.s4View = targetView;
@@ -1980,7 +1947,7 @@ static IMP gOrigSendEvent = NULL;
 
     __block int step = 0;
     const int rampSteps = 8;
-    const int tuneSteps = 10; // Шаги замкнутой самодоводки по реальному currentTurnInput.force!
+    const int tuneSteps = 10;
     const int totalSteps = rampSteps + tuneSteps;
     double targetAngle = res.bestAngle;
     double targetPower = res.bestPower;
@@ -1999,13 +1966,11 @@ static IMP gOrigSendEvent = NULL;
             ev.s4Time = t.s4Time;
             [targetView touchesMoved:set withEvent:ev];
         } else if (step < totalSteps) {
-            // Замкнутая самодоводка: читаем живой вектор силы игры и докручиваем до <0.3°!
             S4Vec2Int liveF = {0, 0};
             if (readLiveAimForce(&liveF)) {
                 double liveAng = atan2((double)liveF.y, (double)liveF.x);
                 double errAng = atan2(sin(targetAngle - liveAng), cos(targetAngle - liveAng));
 
-                // В экранных координатах (+Y вниз) поворот физ. угла на +errAng = поворот экрана на -errAng
                 double rot = -errAng * 0.72;
                 double cr = cos(rot), sr = sin(rot);
                 CGFloat vx = t.s4Loc.x - startPt.x;
@@ -2013,7 +1978,6 @@ static IMP gOrigSendEvent = NULL;
                 CGFloat nx = (CGFloat)(vx * cr - vy * sr);
                 CGFloat ny = (CGFloat)(vx * sr + vy * cr);
 
-                // Если сила не 100%, подгоняем и длину натяжения
                 if (targetPower < 0.98 && gLearnedMaxForce > 500) {
                     double liveMag = hypot((double)liveF.x, (double)liveF.y);
                     double wantMag = (double)gLearnedMaxForce * targetPower;
@@ -2030,7 +1994,6 @@ static IMP gOrigSendEvent = NULL;
                 t.s4Prev = t.s4Loc;
                 t.s4Loc = nextPt;
 
-                // Если уже попали идеально (< 0.25°), не ждём оставшиеся тики — сразу бьём!
                 if (fabs(errAng) < 0.0045 && step >= rampSteps + 3) {
                     step = totalSteps - 1;
                 }
@@ -2061,14 +2024,16 @@ static void swizzled_sendEvent(id self, SEL _cmd, UIEvent *event) {
 }
 
 static UIWindow *getActiveWindow(void) {
+    UIWindow *fallback = nil;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-        if (s.activationState == UISceneActivationStateForegroundActive && [s isKindOfClass:[UIWindowScene class]]) {
-            UIWindowScene *ws = (UIWindowScene *)s;
-            for (UIWindow *w in ws.windows) if (w.isKeyWindow) return w;
-            if (ws.windows.count) return ws.windows.firstObject;
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        for (UIWindow *w in ws.windows) {
+            if (w.isKeyWindow) return w;
+            if (!fallback) fallback = w;
         }
     }
-    return [UIApplication sharedApplication].keyWindow;
+    return fallback;
 }
 
 __attribute__((constructor))
