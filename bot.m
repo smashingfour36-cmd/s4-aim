@@ -20,6 +20,9 @@ typedef void *(*fn_assembly_get_image)(void *assembly);
 typedef const char *(*fn_image_get_name)(void *image);
 typedef void *(*fn_class_from_name)(void *image, const char *ns, const char *name);
 typedef void *(*fn_obj_get_class)(void *obj);
+typedef const char *(*fn_cls_get_name)(void *klass);
+typedef void *(*fn_cls_get_type)(void *klass);
+typedef void *(*fn_type_get_object)(void *type);
 typedef void *(*fn_cls_get_method)(void *klass, const char *name, int argsCount);
 typedef void *(*fn_cls_get_field)(void *klass, const char *name);
 typedef void (*fn_field_get_value)(void *obj, void *field, void *value);
@@ -36,6 +39,9 @@ typedef struct {
     fn_image_get_name img_name;
     fn_class_from_name cls_from_name;
     fn_obj_get_class obj_get_class;
+    fn_cls_get_name cls_get_name;
+    fn_cls_get_type cls_get_type;
+    fn_type_get_object type_get_object;
     fn_cls_get_method cls_get_method;
     fn_cls_get_field cls_get_field;
     fn_field_get_value field_get_value;
@@ -44,7 +50,6 @@ typedef struct {
     fn_object_unbox unbox;
     fn_object_new object_new;
 
-    // Cached classes & methods
     void *m_getEngine;
     void *m_applyForce;
     void *m_physToView;
@@ -53,14 +58,18 @@ typedef struct {
     void *m_camWorldToScreen;
     void *m_scrW;
     void *m_scrH;
+    void *m_findObjByType;
     void *c_shotStartData;
     void *m_shotStartCtor;
     void *c_vec2iBase;
     void *m_vec2iCtor;
+    void *c_matchTableView;
+    void *c_rMatchControlls;
     int32_t cachedPowerMult;
 } IL2API;
 
 static IL2API gApi = {0};
+static int32_t gLearnedMaxForce = 0;
 
 static double nowMs(void) {
     static mach_timebase_info_data_t tb = {0};
@@ -104,6 +113,9 @@ static BOOL initIL2API(void) {
     gApi.img_name         = dlsym(h, "il2cpp_image_get_name");
     gApi.cls_from_name    = dlsym(h, "il2cpp_class_from_name");
     gApi.obj_get_class    = dlsym(h, "il2cpp_object_get_class");
+    gApi.cls_get_name     = dlsym(h, "il2cpp_class_get_name");
+    gApi.cls_get_type     = dlsym(h, "il2cpp_class_get_type");
+    gApi.type_get_object  = dlsym(h, "il2cpp_type_get_object");
     gApi.cls_get_method   = dlsym(h, "il2cpp_class_get_method_from_name");
     gApi.cls_get_field    = dlsym(h, "il2cpp_class_get_field_from_name");
     gApi.field_get_value  = dlsym(h, "il2cpp_field_get_value");
@@ -143,18 +155,17 @@ static BOOL initIL2API(void) {
         void *pv = gApi.cls_from_name(asmImg, "Assets.Scripts.View.Match", "PhysicsView");
         if (pv) gApi.m_physToView = gApi.cls_get_method(pv, "PhysicsUnitsToViewUnits", 1);
 
+        gApi.c_matchTableView  = gApi.cls_from_name(asmImg, "Assets.Scripts.View.Match", "MatchTableView");
+        gApi.c_rMatchControlls = gApi.cls_from_name(asmImg, "", "rMatchControlls");
+
         int32_t pm = 0;
-        void *mtv = gApi.cls_from_name(asmImg, "Assets.Scripts.View.Match", "MatchTableView");
-        if (mtv && gApi.field_static_get) {
-            void *f = gApi.cls_get_field(mtv, "POWER_MULTIPLICATOR");
+        if (gApi.c_matchTableView && gApi.field_static_get) {
+            void *f = gApi.cls_get_field(gApi.c_matchTableView, "POWER_MULTIPLICATOR");
             if (f) gApi.field_static_get(f, &pm);
         }
-        if (pm <= 0) {
-            void *rmc = gApi.cls_from_name(asmImg, "", "rMatchControlls");
-            if (rmc && gApi.field_static_get) {
-                void *f = gApi.cls_get_field(rmc, "POWER_MULTIPLICATOR");
-                if (f) gApi.field_static_get(f, &pm);
-            }
+        if (pm <= 0 && gApi.c_rMatchControlls && gApi.field_static_get) {
+            void *f = gApi.cls_get_field(gApi.c_rMatchControlls, "POWER_MULTIPLICATOR");
+            if (f) gApi.field_static_get(f, &pm);
         }
         gApi.cachedPowerMult = pm;
     }
@@ -169,6 +180,11 @@ static BOOL initIL2API(void) {
         if (scrC) {
             gApi.m_scrW = gApi.cls_get_method(scrC, "get_width", 0);
             gApi.m_scrH = gApi.cls_get_method(scrC, "get_height", 0);
+        }
+        void *objC = gApi.cls_from_name(uCore, "UnityEngine", "Object");
+        if (objC) {
+            gApi.m_findObjByType = gApi.cls_get_method(objC, "FindFirstObjectByType", 1);
+            if (!gApi.m_findObjByType) gApi.m_findObjByType = gApi.cls_get_method(objC, "FindObjectOfType", 1);
         }
     }
     return gApi.m_getEngine != NULL;
@@ -210,6 +226,12 @@ static int16_t callInt16(void *obj, const char *name) {
     return (ok && r) ? *(int16_t *)gApi.unbox(r) : 0;
 }
 
+static uint8_t callByte(void *obj, const char *name) {
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? *(uint8_t *)gApi.unbox(r) : 0;
+}
+
 static BOOL callBool(void *obj, const char *name) {
     BOOL ok = NO;
     void *r = callM(obj, name, 0, NULL, &ok);
@@ -247,15 +269,108 @@ static void il2StrToC(void *strObj, char *buf, size_t maxLen) {
     buf[len] = '\0';
 }
 
-// ================= МОДЕЛЬ БОЯ И СПОСОБНОСТЕЙ 75+ ГЕРОЕВ =================
-#define MAX_UNITS 24
-#define MAX_PATH_PTS 64
+static BOOL keyHas(const char *key, const char *sub) {
+    if (!key || !sub) return NO;
+    return strcasestr(key, sub) != NULL;
+}
+
+// Чтение живого TurnAimInput.force прямо из MatchTableView / rMatchControlls (для 100% точности свайпа)
+static BOOL readLiveAimForce(S4Vec2Int *outForce) {
+    if (!outForce || !gApi.m_findObjByType || !gApi.cls_get_type || !gApi.type_get_object) return NO;
+    void *classes[2] = { gApi.c_rMatchControlls, gApi.c_matchTableView };
+    for (int i = 0; i < 2; i++) {
+        if (!classes[i]) continue;
+        void *t = gApi.cls_get_type(classes[i]);
+        if (!t) continue;
+        void *sysType = gApi.type_get_object(t);
+        if (!sysType) continue;
+        void *args[1] = { sysType };
+        BOOL ok = NO;
+        void *ctrl = callCached(gApi.m_findObjByType, NULL, args, &ok);
+        if (!ok || !ctrl) continue;
+        void *ti = readFieldPtr(ctrl, "currentTurnInput");
+        if (!ti) continue;
+        S4Vec2Int fv = callVec2(ti, "get_Force");
+        if (fv.x != 0 || fv.y != 0) {
+            *outForce = fv;
+            int32_t mag = (int32_t)llround(hypot((double)fv.x, (double)fv.y));
+            if (mag > gLearnedMaxForce && mag <= 500000) gLearnedMaxForce = mag;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// ================= МОДЕЛЬ БОЯ И ПРОФИЛИ ВСЕХ 75+ ГЕРОЕВ =================
+#define MAX_UNITS 28
+#define MAX_PATH_PTS 96
+
+enum {
+    HFLAG_BARBARIAN   = 1 << 0,
+    HFLAG_GOBLIN      = 1 << 1,
+    HFLAG_WALL_BONUS  = 1 << 2,
+    HFLAG_BERSERKER   = 1 << 3,
+    HFLAG_ASSASSIN    = 1 << 4,
+    HFLAG_TREANT      = 1 << 5,
+    HFLAG_GIANT_AOE   = 1 << 6,
+    HFLAG_SPLASH      = 1 << 7,
+    HFLAG_ARCHER      = 1 << 8,
+    HFLAG_ALLY_BUFFER = 1 << 9,
+    HFLAG_ENEMY_ENCH  = 1 << 10,
+    HFLAG_GENIE       = 1 << 11,
+    HFLAG_ENCH_KILLER = 1 << 12,
+    HFLAG_VAMPIRE     = 1 << 13,
+    HFLAG_MULTI_RAMP  = 1 << 14,
+    HFLAG_KNIGHT_SHLD = 1 << 15,
+    HFLAG_JAGUAR      = 1 << 16,
+    HFLAG_REVIVER     = 1 << 17,
+    HFLAG_DEATH_BOMB  = 1 << 18,
+    HFLAG_GO_THROUGH  = 1 << 19
+};
+
+static uint32_t classifyHeroKey(const char *k) {
+    uint32_t f = 0;
+    if (!k || !k[0]) return 0;
+    if (keyHas(k, "barbarian")) f |= HFLAG_BARBARIAN;
+    if (keyHas(k, "goblin") && !keyHas(k, "firegoblin")) f |= HFLAG_GOBLIN;
+    if (keyHas(k, "dragonkid") || keyHas(k, "guardian") || keyHas(k, "echo")) f |= HFLAG_WALL_BONUS;
+    if (keyHas(k, "berserker")) f |= HFLAG_BERSERKER;
+    if (keyHas(k, "assassin"))  f |= HFLAG_ASSASSIN;
+    if (keyHas(k, "treant"))    f |= HFLAG_TREANT;
+    if (keyHas(k, "giant") || keyHas(k, "golem") || keyHas(k, "druid") || keyHas(k, "klausy")) f |= HFLAG_GIANT_AOE;
+    if (keyHas(k, "orc") || keyHas(k, "wizard") || keyHas(k, "dragon") || keyHas(k, "rocketeer") ||
+        keyHas(k, "bomber") || keyHas(k, "firegoblin") || keyHas(k, "catfolk") || keyHas(k, "otter") ||
+        keyHas(k, "scarecrow") || keyHas(k, "farmer") || keyHas(k, "spike") || keyHas(k, "arsonist") ||
+        keyHas(k, "unchainedmage")) f |= HFLAG_SPLASH;
+    if (keyHas(k, "archer") || keyHas(k, "huntress") || keyHas(k, "sentinel") || keyHas(k, "laser")) f |= HFLAG_ARCHER;
+    if (keyHas(k, "priest") || keyHas(k, "paladin") || keyHas(k, "enchantress") || keyHas(k, "banshee") ||
+        keyHas(k, "warlord") || keyHas(k, "blacksmith") || keyHas(k, "frog") || keyHas(k, "archon") ||
+        keyHas(k, "kong") || keyHas(k, "avenger") || keyHas(k, "artisan")) f |= HFLAG_ALLY_BUFFER;
+    if (keyHas(k, "zombie") || keyHas(k, "sorceress") || keyHas(k, "shaman") || keyHas(k, "snowqueen") ||
+        keyHas(k, "mummy") || keyHas(k, "slime") || keyHas(k, "glacyo") || keyHas(k, "witch") ||
+        keyHas(k, "bloodmonk") || keyHas(k, "stalker") || keyHas(k, "anglerfish")) f |= HFLAG_ENEMY_ENCH;
+    if (keyHas(k, "genie")) f |= HFLAG_GENIE;
+    if (keyHas(k, "naga") || keyHas(k, "satyr") || keyHas(k, "frostfox") || keyHas(k, "striker")) f |= HFLAG_ENCH_KILLER;
+    if (keyHas(k, "vampire") || keyHas(k, "bloodbite") || keyHas(k, "pirate")) f |= HFLAG_VAMPIRE;
+    if (keyHas(k, "yeti") || keyHas(k, "micebandits") || keyHas(k, "thunderoni") || keyHas(k, "samurai") ||
+        keyHas(k, "viking") || keyHas(k, "monkeyking") || keyHas(k, "kage") || keyHas(k, "dionel") ||
+        keyHas(k, "werewolf") || keyHas(k, "gargoyle") || keyHas(k, "owl") || keyHas(k, "griffin") ||
+        keyHas(k, "cultist") || keyHas(k, "bamboosoldier") || keyHas(k, "dude")) f |= HFLAG_MULTI_RAMP;
+    if (keyHas(k, "knight")) f |= HFLAG_KNIGHT_SHLD;
+    if (keyHas(k, "jaguar")) f |= HFLAG_JAGUAR;
+    if (keyHas(k, "skeleton") || keyHas(k, "phoenix")) f |= HFLAG_REVIVER;
+    if (keyHas(k, "bomber") || keyHas(k, "dynamite") || keyHas(k, "bomb") || keyHas(k, "robot")) f |= HFLAG_DEATH_BOMB;
+    if (keyHas(k, "wraith")) f |= HFLAG_GO_THROUGH;
+    return f;
+}
 
 typedef struct {
     int16_t unitIndex;
     int16_t playerIndex;
     int32_t actorID;
+    uint8_t externalID;
     char key[40];
+    uint32_t flags;
     int32_t hp;
     int32_t maxHp;
     int32_t damage;
@@ -269,33 +384,34 @@ typedef struct {
     BOOL isEnemy;
     BOOL isAlly;
     BOOL hasEnchant;
+    BOOL isNextEnemy;
     void *rawUnit;
 } S4UnitInfo;
 
 typedef struct {
     BOOL ok;
-    char status[128];
+    char status[148];
     double bestAngle;
     double bestPower;
     double bestScore;
+    int32_t targetForceMag;
     int kills;
     int totalDmg;
     int enemyHits;
+    int allyComboHits;
     int simCount;
     int16_t ownerIdx;
     int activeIdx;
     int unitCount;
     S4UnitInfo units[MAX_UNITS];
+    BOOL killedMask[MAX_UNITS];
+    BOOL hitMask[MAX_UNITS];
+    BOOL allyComboMask[MAX_UNITS];
     int pathLen;
     S4Vec2Int path[MAX_PATH_PTS];
 } S4MoveResult;
 
-static BOOL keyHas(const char *key, const char *sub) {
-    if (!key || !sub) return NO;
-    return strcasestr(key, sub) != NULL;
-}
-
-// Преобразование координат физики -> экран UIWindow (через Unity Camera)
+// Проекция координат физики -> экран UIWindow через Unity Camera
 typedef struct {
     void *cam;
     float unitScale;
@@ -330,7 +446,6 @@ static S4Proj buildProjection(int16_t ownerIdx, CGSize winSize) {
     if (sw <= 0 || sh <= 0) return p;
     p.scrW = sw; p.scrH = sh;
 
-    // Выбираем игровую камеру (ту, где сдвиг на 1000 ед. физики даёт 10%..55% ширины экрана)
     void *cands[16];
     int nCands = 0;
     if (gApi.m_camGetAll) {
@@ -379,98 +494,336 @@ static CGPoint physToScreen(S4Proj p, S4Vec2Int pos) {
                                (CGFloat)(1.0f - sp.y / (float)p.scrH) * p.winH);
         }
     }
-    // Резервное линейное преобразование (откалибровано по реальному бою)
     double nx = 0.5 + ((double)pos.x * p.flip) / 3850.0;
     double ny = 0.50 - ((double)pos.y * p.flip) / 9600.0;
     return CGPointMake((CGFloat)(nx * p.winW), (CGFloat)(ny * p.winH));
 }
 
-// Контекст быстрого симулятора поверх родного Geewa.Physics
+// ================= НАТИВНЫЙ СИМУЛЯТОР (БЕЗ ПЕРЕПОЛНЕНИЯ ID) =================
 typedef struct {
     void *engine;
     void *world;
     void *origScene;
-    void *clonedScene;
+    void *reusableClone;
+    int32_t reusableCloneID;
+    BOOL canReuseClone;
+    BOOL useRunSimulation;
+
     void *activeRawUnit;
     int activeIdx;
     int activeActorID;
     int unitCount;
+    int totalAliveEnemies;
     S4UnitInfo units[MAX_UNITS];
-    int actorToUnit[256];
 
-    // Кэшированные методы сцены/мира/событий для максимальной скорости
+    double arenaHalfW;
+    double arenaHalfH;
+    int32_t maxForceInput;
+
+    // Кэш методов
     void *m_transformForce;
+    void *m_worldSceneAdd;
+    void *m_worldSceneRemove;
+    void *m_worldRunSim;
     void *m_worldShoot;
+    void *m_sceneClone;
     void *m_sceneUpdateClone;
+    void *m_sceneDestroy;
     void *m_sceneGetActor;
     void *m_sceneStep;
     void *m_sceneGetEvents;
     void *m_sceneClearEvents;
     void *m_scenePrepare;
     void *m_ballGetPos;
-    void *m_ballSetState;
+    void *m_ballInvCache;
+
     void *m_listGetCount;
     void *m_listGetItem;
-    void *m_evSphereID;
-    void *m_evOtherID;
-    void *m_evCollision;
-    void *m_colIsStatic;
-    void *m_colContact;
 
-    void *reusableShotData;
-    void *reusableDir;
-    void *reusableSpin;
-
-    int32_t maxForceInput;
-    BOOL useApplyForceFallback;
+    void *shotData;
+    void *shotDir;
+    void *shotSpin;
 } S4SimCtx;
 
-static BOOL launchBallInClone(S4SimCtx *ctx, S4Vec2Int tfForce) {
-    // 1. Сбрасываем клон сцены в исходное состояние боя
-    if (ctx->m_sceneUpdateClone) {
-        void *uArg[1] = { ctx->origScene };
-        BOOL ok = NO;
-        callCached(ctx->m_sceneUpdateClone, ctx->clonedScene, uArg, &ok);
+// Поиск юнита без ограничения [256]: сначала по actorID, затем по externalID
+static inline int findUnitByActor(const S4SimCtx *ctx, int32_t aid, uint8_t extId) {
+    if (aid >= 0) {
+        for (int i = 0; i < ctx->unitCount; i++) {
+            if (ctx->units[i].actorID == aid) return i;
+        }
     }
-
-    // 2. Запускаем шар родным World.Shoot
-    if (!ctx->useApplyForceFallback && ctx->m_worldShoot && ctx->reusableShotData && ctx->reusableDir && ctx->reusableSpin) {
-        *(int32_t *)((uint8_t *)ctx->reusableDir  + 0x10) = tfForce.x;
-        *(int32_t *)((uint8_t *)ctx->reusableDir  + 0x14) = tfForce.y;
-        *(int32_t *)((uint8_t *)ctx->reusableSpin + 0x10) = 0;
-        *(int32_t *)((uint8_t *)ctx->reusableSpin + 0x14) = 0;
-        *(int32_t *)((uint8_t *)ctx->reusableShotData + 0x20) = ctx->activeActorID;
-
-        void *sArgs[2] = { ctx->clonedScene, ctx->reusableShotData };
-        BOOL ok = NO;
-        callCached(ctx->m_worldShoot, ctx->world, sArgs, &ok);
-        if (ok) return YES;
+    if (extId > 0) {
+        for (int i = 0; i < ctx->unitCount; i++) {
+            if (ctx->units[i].externalID == extId) return i;
+        }
     }
+    return -1;
+}
 
-    // 3. Резерв: PhysicsHelper.ApplyForce + перевод состояния в Sliding (1) + PrepareActors
-    void *idArg[1] = { &ctx->activeActorID };
-    void *ball = callCached(ctx->m_sceneGetActor, ctx->clonedScene, idArg, NULL);
-    if (!ball) return NO;
-    if (gApi.m_applyForce) {
-        void *afArgs[2] = { ball, &tfForce };
-        callCached(gApi.m_applyForce, NULL, afArgs, NULL);
+static BOOL initReusableShotData(S4SimCtx *ctx) {
+    if (!gApi.object_new || !gApi.c_shotStartData || !gApi.c_vec2iBase) return NO;
+    ctx->shotDir  = gApi.object_new(gApi.c_vec2iBase);
+    ctx->shotSpin = gApi.object_new(gApi.c_vec2iBase);
+    ctx->shotData = gApi.object_new(gApi.c_shotStartData);
+    if (!ctx->shotDir || !ctx->shotSpin || !ctx->shotData) return NO;
+
+    int32_t z = 0;
+    void *vArgs[2] = { &z, &z };
+    if (gApi.m_vec2iCtor) {
+        callCached(gApi.m_vec2iCtor, ctx->shotDir, vArgs, NULL);
+        callCached(gApi.m_vec2iCtor, ctx->shotSpin, vArgs, NULL);
+    }
+    if (gApi.m_shotStartCtor) {
+        int32_t aid = ctx->activeActorID;
+        void *sArgs[3] = { ctx->shotDir, ctx->shotSpin, &aid };
+        callCached(gApi.m_shotStartCtor, ctx->shotData, sArgs, NULL);
     } else {
-        *(S4Vec2Int *)((uint8_t *)ball + 0x3C) = tfForce;
+        *(void **)((uint8_t *)ctx->shotData + 0x10) = ctx->shotSpin;
+        *(void **)((uint8_t *)ctx->shotData + 0x18) = ctx->shotDir;
+        *(int32_t *)((uint8_t *)ctx->shotData + 0x20) = ctx->activeActorID;
     }
-    *(int32_t *)((uint8_t *)ball + 0x38) = 1; // State.Sliding
-    *(uint8_t *)((uint8_t *)ball + 0x7C) = 0; // isSleeping = false
-    if (ctx->m_scenePrepare) callCached(ctx->m_scenePrepare, ctx->clonedScene, NULL, NULL);
     return YES;
 }
 
-static double evaluateShotNative(S4SimCtx *ctx, double angle, double powerFrac,
-                                 int *outKills, int *outDmg, int *outEnemyHits,
-                                 S4Vec2Int *outPath, int *outPathLen) {
+static void ensureListMethods(void *listObj, void **outCountM, void **outItemM) {
+    if (!listObj) return;
+    void *cls = gApi.obj_get_class(listObj);
+    if (!cls) return;
+    if (outCountM && !*outCountM) *outCountM = gApi.cls_get_method(cls, "get_Count", 0);
+    if (outItemM  && !*outItemM)  *outItemM  = gApi.cls_get_method(cls, "get_Item", 1);
+}
+
+static double extractPathFromShotData(S4SimCtx *ctx, void *sd, S4Vec2Int *outPath, int *outPathLen) {
+    if (!sd) return 0.0;
+    void *simData   = *(void **)((uint8_t *)sd + 0x10);
+    void *frameCnts = *(void **)((uint8_t *)sd + 0x20);
+    void *simActors = *(void **)((uint8_t *)sd + 0x28);
+    if (!simData) return 0.0;
+
+    void *mSimCnt = NULL, *mSimItem = NULL;
+    ensureListMethods(simData, &mSimCnt, &mSimItem);
+    if (!mSimCnt || !mSimItem) return 0.0;
+
+    BOOL ok = NO;
+    void *rTot = callCached(mSimCnt, simData, NULL, &ok);
+    int32_t totalN = (ok && rTot) ? *(int32_t *)gApi.unbox(rTot) : 0;
+    if (totalN <= 0) return 0.0;
+
+    int32_t z0 = 0; void *a0[1] = { &z0 };
+    void *firstElem = callCached(mSimItem, simData, a0, &ok);
+    if (!ok || !firstElem) return 0.0;
+    const char *firstClsName = (gApi.cls_get_name) ? gApi.cls_get_name(gApi.obj_get_class(firstElem)) : "";
+
+    int32_t startOff = 0, myCount = totalN, actorSlot = 0;
+    if (simActors && frameCnts) {
+        void *mACnt = NULL, *mAItem = NULL, *mFCnt = NULL, *mFItem = NULL;
+        ensureListMethods(simActors, &mACnt, &mAItem);
+        ensureListMethods(frameCnts, &mFCnt, &mFItem);
+        if (mACnt && mAItem && mFCnt && mFItem) {
+            void *rA = callCached(mACnt, simActors, NULL, &ok);
+            int32_t nA = (ok && rA) ? *(int32_t *)gApi.unbox(rA) : 0;
+            int32_t offAcc = 0;
+            for (int32_t k = 0; k < nA; k++) {
+                void *kArg[1] = { &k };
+                void *aidObj = callCached(mAItem, simActors, kArg, &ok);
+                int32_t aid = (ok && aidObj) ? *(int32_t *)gApi.unbox(aidObj) : -1;
+                void *fcObj = callCached(mFItem, frameCnts, kArg, &ok);
+                int32_t fc = (ok && fcObj) ? *(int32_t *)gApi.unbox(fcObj) : 0;
+                if (aid == ctx->activeActorID) {
+                    actorSlot = k;
+                    startOff = offAcc;
+                    myCount = fc;
+                    break;
+                }
+                offAcc += fc;
+            }
+        }
+    }
+
+    void *targetList = simData;
+    void *mTCnt = mSimCnt, *mTItem = mSimItem;
+    if (strstr(firstClsName, "List") || strstr(firstClsName, "Collection")) {
+        if (actorSlot >= totalN) actorSlot = 0;
+        void *sArg[1] = { &actorSlot };
+        targetList = callCached(mSimItem, simData, sArg, &ok);
+        if (!ok || !targetList) return 0.0;
+        mTCnt = NULL; mTItem = NULL;
+        ensureListMethods(targetList, &mTCnt, &mTItem);
+        if (!mTCnt || !mTItem) return 0.0;
+        void *rL = callCached(mTCnt, targetList, NULL, &ok);
+        startOff = 0;
+        myCount = (ok && rL) ? *(int32_t *)gApi.unbox(rL) : 0;
+    }
+
+    if (myCount <= 0) return 0.0;
+    if (targetList == simData && startOff + myCount > totalN) myCount = totalN - startOff;
+    if (myCount <= 0) return 0.0;
+
+    int stride = (myCount > (MAX_PATH_PTS - 2)) ? (myCount / (MAX_PATH_PTS - 2)) : 1;
+    if (stride < 1) stride = 1;
+
+    double totalDist = 0.0;
+    S4Vec2Int prev = ctx->units[ctx->activeIdx].pos;
+    int pLen = 0;
+    if (outPath) outPath[pLen++] = prev;
+
+    for (int32_t j = 0; j < myCount; j++) {
+        int32_t idx = startOff + j;
+        void *iArg[1] = { &idx };
+        void *item = callCached(mTItem, targetList, iArg, &ok);
+        if (!ok || !item) continue;
+        void *tr = *(void **)((uint8_t *)item + 0x18);
+        if (!tr) continue;
+        void *vp = *(void **)((uint8_t *)tr + 0x10);
+        if (!vp) continue;
+        S4Vec2Int pt = { *(int32_t *)((uint8_t *)vp + 0x10), *(int32_t *)((uint8_t *)vp + 0x14) };
+        double seg = hypot((double)(pt.x - prev.x), (double)(pt.y - prev.y));
+        if (seg < 4000.0) totalDist += seg;
+        prev = pt;
+        if (outPath && ((j % stride == 0) || (j == myCount - 1)) && pLen < MAX_PATH_PTS) {
+            outPath[pLen++] = pt;
+        }
+    }
+    if (outPathLen) *outPathLen = pLen;
+    return totalDist;
+}
+
+typedef struct {
+    double score;
+    int kills;
+    int totalDmg;
+    int enemyHits;
+    int allyComboHits;
+    double travelDist;
+    BOOL killedMask[MAX_UNITS];
+    BOOL hitMask[MAX_UNITS];
+    BOOL allyComboMask[MAX_UNITS];
+} S4EvalOut;
+
+// Единый обработчик столкновений: ПОЛНЫЙ УРОН ОТ СОЮЗНИКОВ + СПОСОБНОСТИ ВСЕХ 75+ ГЕРОЕВ
+static void processCollisionPair(const S4SimCtx *ctx, int u1, int u2,
+                                 double *simHp, int *hitsTaken, int *hitsDealtByUnit,
+                                 int wallBounces, BOOL *treantBuffed, BOOL *allyTouched,
+                                 BOOL *hasFirstEnemyHit, int *firstHitEnemyIdx,
+                                 double *bonusScore, S4EvalOut *eo) {
+    const S4UnitInfo *A = &ctx->units[u1];
+    const S4UnitInfo *B = &ctx->units[u2];
+
+    // 1. Столкновение с объектом арены (шипы / огонь / лава / пушка / столбы)
+    if (A->isShared || B->isShared) {
+        int otherIdx = A->isShared ? u2 : u1;
+        const S4UnitInfo *oth = &ctx->units[otherIdx];
+        if (oth->isEnemy && simHp[otherIdx] > 0.0) {
+            double hazDmg = (double)ctx->units[ctx->activeIdx].damage * 0.70;
+            simHp[otherIdx] -= hazDmg;
+            hitsTaken[otherIdx]++;
+            eo->hitMask[otherIdx] = YES;
+            *bonusScore += 48.0;
+        } else if (oth->isAlly) {
+            *bonusScore -= 22.0; // Не подставляем своих в ловушки
+        }
+        return;
+    }
+
+    // 2. Любой НАШ герой (активный ИЛИ союзник!) столкнулся с ВРАГОМ
+    //    В Smashing Four союзник наносит полный урон и когда его толкнули во врага, и когда врага толкнули в него!
+    if ((A->isAlly && B->isEnemy) || (B->isAlly && A->isEnemy)) {
+        int attIdx = A->isAlly ? u1 : u2;
+        int defIdx = A->isAlly ? u2 : u1;
+        if (simHp[defIdx] <= 0.0) return;
+
+        const S4UnitInfo *att = &ctx->units[attIdx];
+        const S4UnitInfo *def = &ctx->units[defIdx];
+        BOOL isActiveAtt = (attIdx == ctx->activeIdx);
+
+        double dmg = (double)att->damage;
+        hitsDealtByUnit[attIdx]++;
+        int hNum = hitsDealtByUnit[attIdx];
+
+        // Спецмеханики атакующего (работают и на активном, и на толкнутом союзнике!)
+        if (att->flags & HFLAG_BARBARIAN) {
+            dmg *= (1.0 + 0.42 * (double)(hNum - 1));
+        }
+        if (isActiveAtt && (att->flags & HFLAG_GOBLIN) && wallBounces > 0) {
+            dmg *= (1.0 + 0.58 * (double)wallBounces);
+        }
+        if (isActiveAtt && (att->flags & HFLAG_WALL_BONUS) && wallBounces > 0) {
+            dmg *= (1.0 + 0.35 * (double)wallBounces);
+        }
+        if (!isActiveAtt && (att->flags & HFLAG_ASSASSIN)) {
+            dmg *= 2.15; // Ассасин на чужом ходу бьёт смертельно!
+            *bonusScore += 35.0;
+        }
+        if (att->flags & HFLAG_GENIE) {
+            dmg = (double)def->maxHp * 0.20 + dmg * 0.25;
+        }
+        if ((att->flags & HFLAG_ENCH_KILLER) && def->hasEnchant) {
+            dmg *= 1.65;
+        }
+        if (isActiveAtt && (att->flags & HFLAG_JAGUAR) && def->isNextEnemy) {
+            dmg *= 1.55;
+        }
+        if (isActiveAtt && (att->flags & HFLAG_MULTI_RAMP) && hNum >= 2) {
+            dmg *= 1.32;
+        }
+        if (isActiveAtt && *treantBuffed) {
+            dmg *= 1.65; // Баф Трента за касание на этом ходу!
+        }
+
+        // Щит вражеского Рыцаря режет 1-й удар по нему на этом ходу вдвое
+        if ((def->flags & HFLAG_KNIGHT_SHLD) && hitsTaken[defIdx] == 0) {
+            dmg *= 0.50;
+        }
+
+        simHp[defIdx] -= dmg;
+        hitsTaken[defIdx]++;
+        eo->hitMask[defIdx] = YES;
+
+        if (!isActiveAtt) {
+            eo->allyComboHits++;
+            eo->allyComboMask[attIdx] = YES;
+            *bonusScore += 18.0; // Поощряем умные комбо через союзников (пинбол / подталкивание)
+        } else if (!*hasFirstEnemyHit) {
+            *hasFirstEnemyHit = YES;
+            *firstHitEnemyIdx = defIdx;
+        }
+
+        if ((att->flags & HFLAG_ENEMY_ENCH) && !def->hasEnchant) *bonusScore += 28.0;
+        if ((att->flags & HFLAG_VAMPIRE) && att->hp < att->maxHp) *bonusScore += 18.0;
+        return;
+    }
+
+    // 3. Касание между НАШИМИ героями (Трент, хилеры, баферы, зарядка Ракетчика)
+    if (A->isAlly && B->isAlly) {
+        int otherAlly = (u1 == ctx->activeIdx) ? u2 : ((u2 == ctx->activeIdx) ? u1 : -1);
+        if (otherAlly >= 0) {
+            allyTouched[otherAlly] = YES;
+            const S4UnitInfo *act  = &ctx->units[ctx->activeIdx];
+            const S4UnitInfo *ally = &ctx->units[otherAlly];
+            if (ally->flags & HFLAG_TREANT) {
+                *treantBuffed = YES;
+                *bonusScore += 24.0;
+            }
+            if (keyHas(ally->key, "rocketeer")) {
+                *bonusScore += 25.0;
+            }
+            if (act->flags & HFLAG_ALLY_BUFFER) {
+                *bonusScore += (ally->hp < ally->maxHp || !ally->hasEnchant) ? 34.0 : 12.0;
+            }
+        }
+    }
+}
+
+static S4EvalOut evaluateShot(S4SimCtx *ctx, double angle, double powerFrac,
+                              S4Vec2Int *outPath, int *outPathLen) {
+    S4EvalOut eo = {0};
+    eo.score = -1e9;
+    if (outPathLen) *outPathLen = 0;
+
     int32_t fx = (int32_t)llround(cos(angle) * (double)ctx->maxForceInput * powerFrac);
     int32_t fy = (int32_t)llround(sin(angle) * (double)ctx->maxForceInput * powerFrac);
     S4Vec2Int rawF = { fx, fy };
 
-    // Переводим силу в реальный вектор скорости через родной PTFEngine.TransformForce
     S4Vec2Int tf = rawF;
     if (ctx->m_transformForce && ctx->activeRawUnit) {
         void *tfArgs[2] = { &rawF, ctx->activeRawUnit };
@@ -479,308 +832,335 @@ static double evaluateShotNative(S4SimCtx *ctx, double angle, double powerFrac,
         if (tfOk && r) tf = *(S4Vec2Int *)gApi.unbox(r);
     }
 
-    if (!launchBallInClone(ctx, tf)) return -1e9;
+    // Берём либо переиспользуемый клон (сброшенный через UpdateSimulationClone), либо свежий клон
+    BOOL ok = NO;
+    void *cloned = NULL;
+    int32_t cloneID = -1;
+    BOOL ownsClone = NO;
 
-    // Получаем указатели на динамические шары в клоне
-    void *ballPtrs[MAX_UNITS] = {0};
-    for (int i = 0; i < ctx->unitCount; i++) {
-        if (ctx->units[i].actorID >= 0 && ctx->units[i].alive) {
-            int32_t aid = ctx->units[i].actorID;
-            void *aArg[1] = { &aid };
-            ballPtrs[i] = callCached(ctx->m_sceneGetActor, ctx->clonedScene, aArg, NULL);
+    if (ctx->canReuseClone && ctx->reusableClone && ctx->reusableCloneID >= 0) {
+        void *uArg[1] = { ctx->origScene };
+        callCached(ctx->m_sceneUpdateClone, ctx->reusableClone, uArg, &ok);
+        if (ctx->m_sceneClearEvents) callCached(ctx->m_sceneClearEvents, ctx->reusableClone, NULL, NULL);
+        cloned = ctx->reusableClone;
+        cloneID = ctx->reusableCloneID;
+    } else {
+        cloned = callCached(ctx->m_sceneClone, ctx->origScene, NULL, &ok);
+        if (!ok || !cloned) return eo;
+        if (!*(void **)((uint8_t *)cloned + 0x70)) {
+            *(void **)((uint8_t *)cloned + 0x70) = *(void **)((uint8_t *)ctx->origScene + 0x70);
         }
+        ownsClone = YES;
     }
-    void *actBall = ballPtrs[ctx->activeIdx];
-    if (!actBall) return -1e9;
 
-    // Состояние урона и спецэффектов для симуляции
     double simHp[MAX_UNITS];
     int hitsTaken[MAX_UNITS] = {0};
-    int hitsDealtByActive = 0;
-    int allyTouchesByActive = 0;
-    int wallBouncesActive = 0;
-    int sharedHitsEnemy = 0;
-    int sharedHitsAlly = 0;
-    int pairLastStep[MAX_UNITS][MAX_UNITS];
+    int hitsDealtByUnit[MAX_UNITS] = {0};
+    BOOL allyTouched[MAX_UNITS] = {0};
+    int pairLastTick[MAX_UNITS][MAX_UNITS];
     for (int i = 0; i < ctx->unitCount; i++) {
         simHp[i] = (double)ctx->units[i].hp;
-        for (int j = 0; j < ctx->unitCount; j++) pairLastStep[i][j] = -10;
+        for (int j = 0; j < ctx->unitCount; j++) pairLastTick[i][j] = -100;
     }
 
     const S4UnitInfo *actU = &ctx->units[ctx->activeIdx];
-    BOOL isBarbarian   = keyHas(actU->key, "barbarian");
-    BOOL isGoblin      = keyHas(actU->key, "goblin");
-    BOOL isBerserker   = keyHas(actU->key, "berserker");
-    BOOL isGiant       = keyHas(actU->key, "giant");
-    BOOL isArcher      = keyHas(actU->key, "archer") || keyHas(actU->key, "huntress");
-    BOOL isSplash      = keyHas(actU->key, "orc") || keyHas(actU->key, "wizard") || keyHas(actU->key, "dragon") || keyHas(actU->key, "rocketeer") || keyHas(actU->key, "bomber") || keyHas(actU->key, "firegoblin") || keyHas(actU->key, "catfolk") || keyHas(actU->key, "otter");
-    BOOL isAllyBuffer  = keyHas(actU->key, "priest") || keyHas(actU->key, "paladin") || keyHas(actU->key, "enchantress") || keyHas(actU->key, "banshee") || keyHas(actU->key, "warlord") || keyHas(actU->key, "blacksmith") || keyHas(actU->key, "frog") || keyHas(actU->key, "archon") || keyHas(actU->key, "kong");
-    BOOL isEnemyEnch   = keyHas(actU->key, "zombie") || keyHas(actU->key, "sorceress") || keyHas(actU->key, "shaman") || keyHas(actU->key, "snowqueen") || keyHas(actU->key, "mummy") || keyHas(actU->key, "slime") || keyHas(actU->key, "glacyo");
-    BOOL isGenie       = keyHas(actU->key, "genie");
-    BOOL isNaga        = keyHas(actU->key, "naga");
-    BOOL isVampire     = keyHas(actU->key, "vampire") || keyHas(actU->key, "bloodbite");
-    BOOL isYeti        = keyHas(actU->key, "yeti");
-    BOOL isJaguar      = keyHas(actU->key, "jaguar");
-    BOOL isTreantHit   = NO;
-
-    double bonusScore = 0.0;
+    int wallBounces = 0;
+    BOOL treantBuffed = NO;
     BOOL hasFirstEnemyHit = NO;
-    S4Vec2Int firstEnemyHitPos = {0, 0};
+    int firstHitEnemyIdx = -1;
+    double bonusScore = 0.0;
 
-    int pLen = 0;
-    if (outPath && ctx->m_ballGetPos) {
-        BOOL ok = NO;
-        void *pr = callCached(ctx->m_ballGetPos, actBall, NULL, &ok);
-        if (ok && pr) outPath[pLen++] = *(S4Vec2Int *)gApi.unbox(pr);
+    // === ЗАПУСК РОДНОГО World.RunSimulation ===
+    BOOL ranNative = NO;
+    void *sd = NULL;
+
+    if (ctx->useRunSimulation && ctx->m_worldRunSim && ctx->shotData) {
+        if (cloneID < 0 && ctx->m_worldSceneAdd) {
+            void *addArg[1] = { cloned };
+            void *rID = callCached(ctx->m_worldSceneAdd, ctx->world, addArg, &ok);
+            if (ok && rID) cloneID = *(int32_t *)gApi.unbox(rID);
+        }
+        if (cloneID >= 0) {
+            *(int32_t *)((uint8_t *)ctx->shotDir  + 0x10) = tf.x;
+            *(int32_t *)((uint8_t *)ctx->shotDir  + 0x14) = tf.y;
+            *(int32_t *)((uint8_t *)ctx->shotSpin + 0x10) = 0;
+            *(int32_t *)((uint8_t *)ctx->shotSpin + 0x14) = 0;
+            *(int32_t *)((uint8_t *)ctx->shotData + 0x20) = ctx->activeActorID;
+
+            int32_t fps = 60;
+            void *runArgs[6] = { &cloneID, &fps, ctx->shotData, NULL, NULL, NULL };
+            sd = callCached(ctx->m_worldRunSim, ctx->world, runArgs, &ok);
+            if (ok && sd) ranNative = YES;
+        }
     }
 
-    int32_t fps = 60;
-    uint8_t b0 = 0, b1 = 0;
-    void *stepArgs[3] = { &fps, &b0, &b1 };
-
-    // Главный цикл родной физики (до 200 кадров = 3.3 сек реального боя)
-    for (int step = 0; step < 200; step++) {
-        callCached(ctx->m_sceneStep, ctx->clonedScene, stepArgs, NULL);
-
-        // Читаем все реальные события столкновений этого кадра
-        void *evList = ctx->m_sceneGetEvents ? callCached(ctx->m_sceneGetEvents, ctx->clonedScene, NULL, NULL) : NULL;
+    if (ranNative) {
+        void *evList = *(void **)((uint8_t *)sd + 0x18);
         if (evList) {
-            if (!ctx->m_listGetCount) {
-                void *lc = gApi.obj_get_class(evList);
-                ctx->m_listGetCount = gApi.cls_get_method(lc, "get_Count", 0);
-                ctx->m_listGetItem  = gApi.cls_get_method(lc, "get_Item", 1);
-            }
-            BOOL okC = NO;
-            void *rc = callCached(ctx->m_listGetCount, evList, NULL, &okC);
-            int32_t evCnt = (okC && rc) ? *(int32_t *)gApi.unbox(rc) : 0;
+            ensureListMethods(evList, &ctx->m_listGetCount, &ctx->m_listGetItem);
+            void *rCnt = ctx->m_listGetCount ? callCached(ctx->m_listGetCount, evList, NULL, &ok) : NULL;
+            int32_t evCnt = (ok && rCnt) ? *(int32_t *)gApi.unbox(rCnt) : 0;
 
             for (int32_t ei = 0; ei < evCnt; ei++) {
                 void *iArg[1] = { &ei };
-                void *ev = callCached(ctx->m_listGetItem, evList, iArg, NULL);
-                if (!ev) continue;
-                if (!ctx->m_evSphereID) {
-                    void *ec = gApi.obj_get_class(ev);
-                    ctx->m_evSphereID  = gApi.cls_get_method(ec, "get_SphereID", 0);
-                    ctx->m_evOtherID   = gApi.cls_get_method(ec, "get_OtherID", 0);
-                    ctx->m_evCollision = gApi.cls_get_method(ec, "get_Collision", 0);
-                }
-                BOOL ok1 = NO, ok2 = NO;
-                void *r1 = callCached(ctx->m_evSphereID, ev, NULL, &ok1);
-                void *r2 = callCached(ctx->m_evOtherID, ev, NULL, &ok2);
-                int32_t aid1 = (ok1 && r1) ? *(int32_t *)gApi.unbox(r1) : -1;
-                int32_t aid2 = (ok2 && r2) ? *(int32_t *)gApi.unbox(r2) : -1;
+                void *ev = callCached(ctx->m_listGetItem, evList, iArg, &ok);
+                if (!ok || !ev) continue;
 
-                int u1 = (aid1 >= 0 && aid1 < 256) ? ctx->actorToUnit[aid1] : -1;
-                int u2 = (aid2 >= 0 && aid2 < 256) ? ctx->actorToUnit[aid2] : -1;
+                uint8_t evType = *(uint8_t *)((uint8_t *)ev + 0x10);
+                int32_t ticks  = *(int32_t *)((uint8_t *)ev + 0x14);
+                int32_t aid1   = *(int32_t *)((uint8_t *)ev + 0x18);
+                int32_t aid2   = *(int32_t *)((uint8_t *)ev + 0x1C);
+                uint8_t ext1   = *(uint8_t *)((uint8_t *)ev + 0x20);
+                uint8_t ext2   = *(uint8_t *)((uint8_t *)ev + 0x21);
 
-                // Отскок активного героя от стены/препятствия
-                if ((u1 == ctx->activeIdx && u2 < 0) || (u2 == ctx->activeIdx && u1 < 0)) {
-                    wallBouncesActive++;
+                int u1 = findUnitByActor(ctx, aid1, ext1);
+                int u2 = findUnitByActor(ctx, aid2, ext2);
+
+                if (evType == 2 || (u1 == ctx->activeIdx && u2 < 0) || (u2 == ctx->activeIdx && u1 < 0)) {
+                    if (u1 == ctx->activeIdx || u2 == ctx->activeIdx) wallBounces++;
                     continue;
                 }
-
                 if (u1 >= 0 && u2 >= 0 && u1 != u2) {
-                    int lo = u1 < u2 ? u1 : u2;
-                    int hi = u1 < u2 ? u2 : u1;
-                    if (step - pairLastStep[lo][hi] < 4) continue;
-                    pairLastStep[lo][hi] = step;
-
-                    const S4UnitInfo *A = &ctx->units[u1];
-                    const S4UnitInfo *B = &ctx->units[u2];
-
-                    // Проверяем попадание в объекты арены (шипы/пушка/огонь/бампер)
-                    if (A->isShared || B->isShared) {
-                        const S4UnitInfo *other = A->isShared ? B : A;
-                        if (other->isEnemy) { sharedHitsEnemy++; bonusScore += 38.0; }
-                        else if (other->isAlly) { sharedHitsAlly++; }
-                        continue;
-                    }
-
-                    // Союзник (или активный) бьёт врага
-                    int attIdx = -1, defIdx = -1;
-                    if (A->isAlly && B->isEnemy)      { attIdx = u1; defIdx = u2; }
-                    else if (B->isAlly && A->isEnemy) { attIdx = u2; defIdx = u1; }
-
-                    if (attIdx >= 0 && defIdx >= 0 && simHp[defIdx] > 0.0) {
-                        const S4UnitInfo *att = &ctx->units[attIdx];
-                        const S4UnitInfo *def = &ctx->units[defIdx];
-                        double dmg = (double)att->damage;
-
-                        if (attIdx == ctx->activeIdx) {
-                            hitsDealtByActive++;
-                            if (isBarbarian) dmg *= (1.0 + 0.42 * (double)(hitsDealtByActive - 1));
-                            if (isGoblin && wallBouncesActive > 0) dmg *= (1.0 + 0.58 * (double)wallBouncesActive);
-                            if (isBerserker && actU->hp * 2 < actU->maxHp) dmg *= 1.60;
-                            if (isGenie) dmg = (double)def->maxHp * 0.20 + dmg * 0.25;
-                            if (isNaga && def->hasEnchant) dmg *= 1.65;
-                            if (isYeti && hitsDealtByActive >= 2) dmg *= 1.55;
-                            if (isJaguar) dmg *= 1.20;
-                            if (isTreantHit) dmg *= 1.65;
-
-                            if (!hasFirstEnemyHit) {
-                                hasFirstEnemyHit = YES;
-                                if (ballPtrs[defIdx] && ctx->m_ballGetPos) {
-                                    BOOL okP = NO;
-                                    void *rp = callCached(ctx->m_ballGetPos, ballPtrs[defIdx], NULL, &okP);
-                                    if (okP && rp) firstEnemyHitPos = *(S4Vec2Int *)gApi.unbox(rp);
-                                }
-                            }
-                            if (isEnemyEnch && !def->hasEnchant) bonusScore += 28.0;
-                            if (isVampire && actU->hp < actU->maxHp) bonusScore += 16.0;
-                            if (isSplash && ballPtrs[defIdx] && ctx->m_ballGetPos) {
-                                // Сплеш по соседним врагам
-                                BOOL okP = NO;
-                                void *rp = callCached(ctx->m_ballGetPos, ballPtrs[defIdx], NULL, &okP);
-                                if (okP && rp) {
-                                    S4Vec2Int dp = *(S4Vec2Int *)gApi.unbox(rp);
-                                    for (int k = 0; k < ctx->unitCount; k++) {
-                                        if (k != defIdx && ctx->units[k].isEnemy && simHp[k] > 0 && ballPtrs[k]) {
-                                            void *kp = callCached(ctx->m_ballGetPos, ballPtrs[k], NULL, &okP);
-                                            if (okP && kp) {
-                                                S4Vec2Int ep = *(S4Vec2Int *)gApi.unbox(kp);
-                                                if (hypot((double)(ep.x - dp.x), (double)(ep.y - dp.y)) < 850.0) {
-                                                    simHp[k] -= dmg * 0.55;
-                                                    hitsTaken[k]++;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            // Союзника толкнули во врага!
-                            if (keyHas(att->key, "assassin")) dmg *= 2.1; // Ассасин наносит крит на чужом ходу!
-                            if (keyHas(att->key, "treant"))   dmg *= 1.3;
-                            bonusScore += 14.0; // Ценим умные бильярдные комбинации через союзников
-                        }
-
-                        // Щит Рыцаря режет первый удар по нему вдвое
-                        if (keyHas(def->key, "knight") && hitsTaken[defIdx] == 0) {
-                            dmg *= 0.5;
-                        }
-
-                        simHp[defIdx] -= dmg;
-                        hitsTaken[defIdx]++;
-                    }
-                    // Активный коснулся союзника (бафы/хил/Трент)
-                    else if (A->isAlly && B->isAlly) {
-                        int allyIdx = (u1 == ctx->activeIdx) ? u2 : ((u2 == ctx->activeIdx) ? u1 : -1);
-                        if (allyIdx >= 0) {
-                            allyTouchesByActive++;
-                            const S4UnitInfo *ally = &ctx->units[allyIdx];
-                            if (keyHas(ally->key, "treant")) { isTreantHit = YES; bonusScore += 22.0; }
-                            if (isAllyBuffer) {
-                                bonusScore += (ally->hp < ally->maxHp || !ally->hasEnchant) ? 32.0 : 14.0;
-                            }
-                        }
-                    }
+                    int lo = u1 < u2 ? u1 : u2, hi = u1 < u2 ? u2 : u1;
+                    if (ticks - pairLastTick[lo][hi] < 3) continue;
+                    pairLastTick[lo][hi] = ticks;
+                    processCollisionPair(ctx, u1, u2, simHp, hitsTaken, hitsDealtByUnit,
+                                         wallBounces, &treantBuffed, allyTouched,
+                                         &hasFirstEnemyHit, &firstHitEnemyIdx, &bonusScore, &eo);
                 }
             }
-            if (ctx->m_sceneClearEvents) callCached(ctx->m_sceneClearEvents, ctx->clonedScene, NULL, NULL);
         }
-
-        // Сохраняем точку траектории для отрисовки
-        if (outPath && ctx->m_ballGetPos && (step % 3 == 0) && pLen < MAX_PATH_PTS - 1) {
-            BOOL ok = NO;
-            void *pr = callCached(ctx->m_ballGetPos, actBall, NULL, &ok);
-            if (ok && pr) outPath[pLen++] = *(S4Vec2Int *)gApi.unbox(pr);
+        if (outPath || outPathLen) {
+            eo.travelDist = extractPathFromShotData(ctx, sd, outPath, outPathLen);
         }
-
-        // Ранний выход, как только все шары остановились
-        if (step >= 8 && (step % 4 == 0)) {
-            BOOL anyMoving = NO;
-            for (int i = 0; i < ctx->unitCount; i++) {
-                if (ballPtrs[i] && *(uint8_t *)((uint8_t *)ballPtrs[i] + 0x7C) == 0) {
-                    anyMoving = YES; break;
-                }
+    } else {
+        // Резервный пошаговый прогон (если RunSimulation недоступен)
+        if (ctx->m_worldShoot && ctx->shotData) {
+            *(int32_t *)((uint8_t *)ctx->shotDir  + 0x10) = tf.x;
+            *(int32_t *)((uint8_t *)ctx->shotDir  + 0x14) = tf.y;
+            *(int32_t *)((uint8_t *)ctx->shotData + 0x20) = ctx->activeActorID;
+            void *shArgs[2] = { cloned, ctx->shotData };
+            callCached(ctx->m_worldShoot, ctx->world, shArgs, &ok);
+        }
+        int32_t aid = ctx->activeActorID;
+        void *idArg[1] = { &aid };
+        void *actBall = callCached(ctx->m_sceneGetActor, cloned, idArg, NULL);
+        if (actBall && (!ok || *(uint8_t *)((uint8_t *)actBall + 0x7C) != 0)) {
+            if (gApi.m_applyForce) {
+                void *afArgs[2] = { actBall, &tf };
+                callCached(gApi.m_applyForce, NULL, afArgs, NULL);
+            } else {
+                *(S4Vec2Int *)((uint8_t *)actBall + 0x3C) = tf;
             }
-            if (!anyMoving) break;
+            *(int32_t *)((uint8_t *)actBall + 0x38) = 1;
+            *(uint8_t *)((uint8_t *)actBall + 0x7C) = 0;
+            if (ctx->m_ballInvCache) callCached(ctx->m_ballInvCache, actBall, NULL, NULL);
+            if (ctx->m_scenePrepare) callCached(ctx->m_scenePrepare, cloned, NULL, NULL);
         }
+
+        int pLen = 0;
+        S4Vec2Int prevP = actU->pos;
+        if (outPath) outPath[pLen++] = prevP;
+        int32_t fps = 60; uint8_t b0 = 0, b1 = 0;
+        void *stArgs[3] = { &fps, &b0, &b1 };
+
+        for (int step = 0; step < 150; step++) {
+            callCached(ctx->m_sceneStep, cloned, stArgs, NULL);
+            void *evList = ctx->m_sceneGetEvents ? callCached(ctx->m_sceneGetEvents, cloned, NULL, NULL) : NULL;
+            if (evList) {
+                void *mEC = NULL, *mEI = NULL;
+                ensureListMethods(evList, &mEC, &mEI);
+                void *rc = mEC ? callCached(mEC, evList, NULL, &ok) : NULL;
+                int32_t evCnt = (ok && rc) ? *(int32_t *)gApi.unbox(rc) : 0;
+                for (int32_t ei = 0; ei < evCnt; ei++) {
+                    void *iA[1] = { &ei };
+                    void *ev = callCached(mEI, evList, iA, NULL);
+                    if (!ev) continue;
+                    int32_t aid1 = callInt(ev, "get_SphereID");
+                    int32_t aid2 = callInt(ev, "get_OtherID");
+                    uint8_t ext1 = (uint8_t)callInt(ev, "get_SphereExternalID");
+                    uint8_t ext2 = (uint8_t)callInt(ev, "get_OtherExternalID");
+                    int u1 = findUnitByActor(ctx, aid1, ext1);
+                    int u2 = findUnitByActor(ctx, aid2, ext2);
+                    if ((u1 == ctx->activeIdx && u2 < 0) || (u2 == ctx->activeIdx && u1 < 0)) {
+                        wallBounces++;
+                    } else if (u1 >= 0 && u2 >= 0 && u1 != u2) {
+                        int lo = u1 < u2 ? u1 : u2, hi = u1 < u2 ? u2 : u1;
+                        if (step - pairLastTick[lo][hi] < 4) continue;
+                        pairLastTick[lo][hi] = step;
+                        processCollisionPair(ctx, u1, u2, simHp, hitsTaken, hitsDealtByUnit,
+                                             wallBounces, &treantBuffed, allyTouched,
+                                             &hasFirstEnemyHit, &firstHitEnemyIdx, &bonusScore, &eo);
+                    }
+                }
+                if (ctx->m_sceneClearEvents) callCached(ctx->m_sceneClearEvents, cloned, NULL, NULL);
+            }
+            if (actBall && ctx->m_ballGetPos) {
+                void *rp = callCached(ctx->m_ballGetPos, actBall, NULL, &ok);
+                if (ok && rp) {
+                    S4Vec2Int cp = *(S4Vec2Int *)gApi.unbox(rp);
+                    eo.travelDist += hypot((double)(cp.x - prevP.x), (double)(cp.y - prevP.y));
+                    prevP = cp;
+                    if (outPath && (step % 2 == 0) && pLen < MAX_PATH_PTS - 1) outPath[pLen++] = cp;
+                }
+                if (step >= 10 && (step % 4 == 0) && *(uint8_t *)((uint8_t *)actBall + 0x7C) != 0) break;
+            }
+        }
+        if (outPathLen) *outPathLen = pLen;
     }
 
-    // Финальная позиция активного героя
-    S4Vec2Int endActPos = actU->pos;
-    if (ctx->m_ballGetPos) {
-        BOOL ok = NO;
-        void *pr = callCached(ctx->m_ballGetPos, actBall, NULL, &ok);
-        if (ok && pr) {
-            endActPos = *(S4Vec2Int *)gApi.unbox(pr);
-            if (outPath && pLen < MAX_PATH_PTS) outPath[pLen++] = endActPos;
+    // Финальные позиции героев после удара (для AoE, сплеша и позиционной защиты!)
+    S4Vec2Int endPos[MAX_UNITS];
+    for (int i = 0; i < ctx->unitCount; i++) {
+        endPos[i] = ctx->units[i].pos;
+        if (ctx->units[i].actorID >= 0 && ctx->m_sceneGetActor && ctx->m_ballGetPos) {
+            int32_t aid = ctx->units[i].actorID;
+            void *aArg[1] = { &aid };
+            void *b = callCached(ctx->m_sceneGetActor, cloned, aArg, &ok);
+            if (ok && b) {
+                void *rp = callCached(ctx->m_ballGetPos, b, NULL, &ok);
+                if (ok && rp) endPos[i] = *(S4Vec2Int *)gApi.unbox(rp);
+            }
         }
     }
+    if (eo.travelDist < 1.0) {
+        eo.travelDist = hypot((double)(endPos[ctx->activeIdx].x - actU->pos.x),
+                              (double)(endPos[ctx->activeIdx].y - actU->pos.y));
+    }
 
-    // Способности конца хода: Гигант (AoE вокруг финальной точки) и Стрелок (стрелы после первого удара)
-    if (isGiant && ctx->m_ballGetPos) {
+    // AoE конца хода (Гигант / Голем / Друид) и Сплеш / Стрелы (Орк / Маг / Стрелок / Бомбер / Дракон)
+    if (actU->flags & HFLAG_GIANT_AOE) {
+        S4Vec2Int myEnd = endPos[ctx->activeIdx];
         for (int i = 0; i < ctx->unitCount; i++) {
-            if (ctx->units[i].isEnemy && simHp[i] > 0 && ballPtrs[i]) {
-                BOOL ok = NO;
-                void *pr = callCached(ctx->m_ballGetPos, ballPtrs[i], NULL, &ok);
-                if (ok && pr) {
-                    S4Vec2Int ep = *(S4Vec2Int *)gApi.unbox(pr);
-                    if (hypot((double)(ep.x - endActPos.x), (double)(ep.y - endActPos.y)) < 980.0) {
-                        double aoeDmg = (double)actU->damage * 0.72;
-                        simHp[i] -= aoeDmg;
-                        hitsTaken[i]++;
-                        bonusScore += 35.0;
-                    }
+            if (ctx->units[i].isEnemy && ctx->units[i].alive && simHp[i] > 0.0) {
+                if (hypot((double)(endPos[i].x - myEnd.x), (double)(endPos[i].y - myEnd.y)) < 980.0) {
+                    simHp[i] -= (double)actU->damage * 0.72;
+                    hitsTaken[i]++;
+                    eo.hitMask[i] = YES;
+                    bonusScore += 34.0;
                 }
             }
         }
     }
-    if (isArcher && hasFirstEnemyHit && ctx->m_ballGetPos) {
+    if (((actU->flags & HFLAG_SPLASH) || (actU->flags & HFLAG_ARCHER)) && hasFirstEnemyHit && firstHitEnemyIdx >= 0) {
+        S4Vec2Int fp = ctx->units[firstHitEnemyIdx].pos;
+        double rad = (actU->flags & HFLAG_ARCHER) ? 1120.0 : 880.0;
         for (int i = 0; i < ctx->unitCount; i++) {
-            if (ctx->units[i].isEnemy && simHp[i] > 0 && ballPtrs[i]) {
-                BOOL ok = NO;
-                void *pr = callCached(ctx->m_ballGetPos, ballPtrs[i], NULL, &ok);
-                if (ok && pr) {
-                    S4Vec2Int ep = *(S4Vec2Int *)gApi.unbox(pr);
-                    if (hypot((double)(ep.x - firstEnemyHitPos.x), (double)(ep.y - firstEnemyHitPos.y)) < 1100.0) {
-                        bonusScore += 28.0;
-                    }
+            if (i != firstHitEnemyIdx && ctx->units[i].isEnemy && ctx->units[i].alive && simHp[i] > 0.0) {
+                if (hypot((double)(ctx->units[i].pos.x - fp.x), (double)(ctx->units[i].pos.y - fp.y)) < rad) {
+                    simHp[i] -= (double)actU->damage * ((actU->flags & HFLAG_ARCHER) ? 0.50 : 0.60);
+                    hitsTaken[i]++;
+                    eo.hitMask[i] = YES;
+                    bonusScore += 25.0;
                 }
             }
         }
     }
 
-    // Итоговый расчёт оценки хода (убийства > урон по опасным > комбо > безопасность)
-    int kills = 0;
-    int totalDmg = 0;
-    int totalEnemyHits = 0;
+    // Освобождаем временный клон, если не в режиме переиспользования
+    if (ownsClone) {
+        if (cloneID >= 0 && ctx->m_worldSceneRemove) {
+            void *remArg[1] = { &cloneID };
+            callCached(ctx->m_worldSceneRemove, ctx->world, remArg, NULL);
+        }
+        if (ctx->m_sceneDestroy) callCached(ctx->m_sceneDestroy, cloned, NULL, NULL);
+    }
+
+    // === ОЦЕНКА УРОВНЯ БОГА (ПОБЕДА > МУЛЬТИКИЛЛ > СРЫВ ХОДА ВРАГА > УРОН > ПОЗИЦИЯ) ===
+    int kills = 0, totalDmg = 0, totalEnemyHits = 0;
     double score = bonusScore;
 
     for (int i = 0; i < ctx->unitCount; i++) {
         if (!ctx->units[i].isEnemy || !ctx->units[i].alive) continue;
-        double dealt = (double)ctx->units[i].hp - (simHp[i] > 0.0 ? simHp[i] : 0.0);
+        double remHp = (simHp[i] > 0.0) ? simHp[i] : 0.0;
+        double dealt = (double)ctx->units[i].hp - remHp;
         if (dealt > 0.0) {
             totalDmg += (int)llround(dealt);
             totalEnemyHits += hitsTaken[i];
-            // Доля снятого ХП + абсолютный урон
-            double hpFrac = dealt / (double)(ctx->units[i].maxHp > 0 ? ctx->units[i].maxHp : 1);
-            score += hpFrac * 140.0 + dealt * 1.4;
+            double maxH = (double)(ctx->units[i].maxHp > 0 ? ctx->units[i].maxHp : 1);
+            double threat = 1.0 + (double)ctx->units[i].damage / 32.0 + (ctx->units[i].isNextEnemy ? 0.50 : 0.0);
+
+            score += (dealt / maxH * 155.0 + dealt * 1.65) * threat;
 
             if (simHp[i] <= 0.0) {
                 kills++;
-                // Огромный приоритет за убийство (особенно дамажных героев)
-                score += 240.0 + (double)ctx->units[i].damage * 2.5;
-            } else if (simHp[i] < (double)ctx->units[i].maxHp * 0.25) {
-                score += 30.0; // Оставил на добивание
+                eo.killedMask[i] = YES;
+                double killVal = (300.0 + (double)ctx->units[i].damage * 3.2) * (ctx->units[i].isNextEnemy ? 1.50 : 1.0);
+                if (ctx->units[i].flags & HFLAG_REVIVER) killVal *= 0.85;
+                score += killVal;
+
+                // Анти-оверкилл: при равных убийствах лучше потратить лишний удар на живого врага
+                double overkill = -simHp[i];
+                score -= fmin(overkill * 0.22, 40.0);
+
+                // Осторожно: взрыв Бомбера/Робота после смерти по нашим рядом стоящим союзникам
+                if (ctx->units[i].flags & HFLAG_DEATH_BOMB) {
+                    for (int a = 0; a < ctx->unitCount; a++) {
+                        if (ctx->units[a].isAlly && ctx->units[a].alive) {
+                            if (hypot((double)(endPos[a].x - endPos[i].x), (double)(endPos[a].y - endPos[i].y)) < 850.0) {
+                                score -= 55.0;
+                            }
+                        }
+                    }
+                }
+            } else if (remHp < maxH * 0.20) {
+                score += 28.0;
             }
         }
     }
 
-    // Экспоненциальный бонус за дабл/трипл-килл
-    if (kills >= 2) score += (double)(kills * kills) * 90.0;
-    if (isBarbarian && hitsDealtByActive >= 2) score += (double)(hitsDealtByActive * hitsDealtByActive) * 22.0;
-    if (isGoblin && wallBouncesActive >= 1 && hitsDealtByActive >= 1) score += 25.0 * (double)wallBouncesActive;
+    // Мгновенная победа в матче (убили ВСЕХ оставшихся врагов) — абсолютный приоритет!
+    if (kills >= ctx->totalAliveEnemies && ctx->totalAliveEnemies > 0) {
+        score += 50000.0;
+    } else if (kills >= 2) {
+        score += (double)(kills * kills) * 140.0;
+    }
 
-    // Небольшой штраф, если вообще никого не ударили и просто ткнули союзника
-    if (totalEnemyHits == 0 && !isAllyBuffer) score -= 25.0 * (double)allyTouchesByActive;
+    // Комбо-бонусы за серии ударов и отскоки от стен
+    if (totalEnemyHits >= 2) {
+        score += (double)(totalEnemyHits * totalEnemyHits) * ((actU->flags & HFLAG_BARBARIAN) ? 24.0 : 12.0);
+    }
+    if (((actU->flags & HFLAG_GOBLIN) || (actU->flags & HFLAG_WALL_BONUS)) && wallBounces >= 1 && hitsDealtByUnit[ctx->activeIdx] >= 1) {
+        score += 32.0 * (double)wallBounces;
+    }
 
-    if (outKills) *outKills = kills;
-    if (outDmg) *outDmg = totalDmg;
-    if (outEnemyHits) *outEnemyHits = totalEnemyHits;
-    if (outPathLen) *outPathLen = pLen;
-    return score;
+    // Позиционная защита: не ставим своих кучкой прямо под следующего врага (если не выиграли на этом ходу)
+    if (kills < ctx->totalAliveEnemies) {
+        for (int e = 0; e < ctx->unitCount; e++) {
+            if (!ctx->units[e].isEnemy || !ctx->units[e].alive || simHp[e] <= 0.0 || !ctx->units[e].isNextEnemy) continue;
+            int closeAllies = 0;
+            for (int a = 0; a < ctx->unitCount; a++) {
+                if (ctx->units[a].isAlly && ctx->units[a].alive) {
+                    if (hypot((double)(endPos[a].x - endPos[e].x), (double)(endPos[a].y - endPos[e].y)) < 680.0) {
+                        closeAllies++;
+                    }
+                }
+            }
+            if (closeAllies >= 2) score -= 24.0 * (double)(closeAllies - 1);
+        }
+    }
+
+    // Жёсткий штраф за пустой ход (никого не ударили и не бафнули)
+    if (totalEnemyHits == 0 && !(actU->flags & HFLAG_ALLY_BUFFER)) {
+        score -= 800.0;
+    }
+
+    eo.score = score;
+    eo.kills = kills;
+    eo.totalDmg = totalDmg;
+    eo.enemyHits = totalEnemyHits;
+    return eo;
+}
+
+static void addUniqueAngle(double *arr, int *cnt, int maxCnt, double ang) {
+    if (*cnt >= maxCnt) return;
+    while (ang > M_PI)  ang -= 2.0 * M_PI;
+    while (ang < -M_PI) ang += 2.0 * M_PI;
+    for (int i = 0; i < *cnt; i++) {
+        double d = fabs(atan2(sin(ang - arr[i]), cos(ang - arr[i])));
+        if (d < 0.014) return;
+    }
+    arr[(*cnt)++] = ang;
 }
 
 static S4MoveResult computeGodMove(double forceUserMult) {
@@ -799,6 +1179,7 @@ static S4MoveResult computeGodMove(double forceUserMult) {
 
     int16_t ownerIdx = callInt16(engine, "get_OwnerIndex");
     void *unitOnTurn = callM(engine, "get_UnitOnTurn", 0, NULL, NULL);
+    void *matchModel = readFieldPtr(engine, "matchModel");
     void *turnState  = readFieldPtr(engine, "turnState");
     void *physics    = readFieldPtr(engine, "physics");
     void *world      = physics ? readFieldPtr(physics, "world") : NULL;
@@ -813,21 +1194,41 @@ static S4MoveResult computeGodMove(double forceUserMult) {
     ctx.engine = engine;
     ctx.world = world;
     ctx.origScene = scene;
+    ctx.reusableCloneID = -1;
     ctx.activeRawUnit = unitOnTurn;
     ctx.activeIdx = -1;
     ctx.activeActorID = -1;
-    for (int i = 0; i < 256; i++) ctx.actorToUnit[i] = -1;
+    ctx.arenaHalfW = 1780.0;
+    ctx.arenaHalfH = 2450.0;
+
+    if (matchModel) {
+        void *ts = readFieldPtr(matchModel, "tableSetup");
+        if (ts) {
+            int32_t tw = callInt(ts, "get_Width");
+            int32_t th = callInt(ts, "get_Height");
+            if (tw > 1000 && tw < 20000) ctx.arenaHalfW = (double)tw * 0.5;
+            if (th > 1000 && th < 20000) ctx.arenaHalfH = (double)th * 0.5;
+        }
+    }
+
+    int16_t nextEnemyUnitIdx = -1;
+    if (matchModel) {
+        int32_t oppIdx = (ownerIdx == 0) ? 1 : 0;
+        int32_t zero = 0;
+        void *iArgs[2] = { &oppIdx, &zero };
+        void *nextOpp = callM(matchModel, "GetNextUnitInInitiative", 2, iArgs, NULL);
+        if (nextOpp) nextEnemyUnitIdx = callInt16(nextOpp, "get_UnitIndex");
+    }
 
     int16_t activeUIdx = callInt16(unitOnTurn, "get_UnitIndex");
     int32_t uCount = callInt(turnState, "get_MatchUnitCount");
     int nEnemies = 0;
 
-    for (int32_t i = 0; i <= uCount && ctx.unitCount < MAX_UNITS; i++) {
+    for (int32_t i = 0; i <= uCount + 3 && ctx.unitCount < MAX_UNITS; i++) {
         void *arg[1] = { &i };
         void *u = callM(turnState, "GetUnitAt", 1, arg, NULL);
         if (!u) continue;
         int16_t uid = callInt16(u, "get_UnitIndex");
-        // Защита от дубликатов
         BOOL dup = NO;
         for (int k = 0; k < ctx.unitCount; k++) if (ctx.units[k].unitIndex == uid) { dup = YES; break; }
         if (dup) continue;
@@ -848,213 +1249,359 @@ static S4MoveResult computeGodMove(double forceUserMult) {
         info.isAlly      = !info.isShared && (info.playerIndex == ownerIdx);
         info.isEnemy     = !info.isShared && (info.playerIndex != ownerIdx);
         info.hasEnchant  = (callM(u, "get_Enchant", 0, NULL, NULL) != NULL);
+        info.isNextEnemy = (info.isEnemy && uid == nextEnemyUnitIdx);
         info.rawUnit     = u;
         il2StrToC(callM(u, "get_Key", 0, NULL, NULL), info.key, sizeof(info.key));
+        info.flags = classifyHeroKey(info.key);
 
         int32_t uid32 = uid;
         void *aArg[1] = { &uid32 };
         void *actor = callM(turnState, "GetUnitActor", 1, aArg, NULL);
-        info.actorID = actor ? callInt(actor, "get_ID") : -1;
+        info.actorID    = actor ? callInt(actor, "get_ID") : -1;
+        info.externalID = actor ? callByte(actor, "get_ExternalIdentifier") : 0;
 
         int slot = ctx.unitCount++;
         ctx.units[slot] = info;
-        if (info.actorID >= 0 && info.actorID < 256) ctx.actorToUnit[info.actorID] = slot;
         if (uid == activeUIdx) { ctx.activeIdx = slot; ctx.activeActorID = info.actorID; }
         if (info.isEnemy && info.alive) nEnemies++;
     }
+    ctx.totalAliveEnemies = nEnemies;
 
     if (ctx.activeIdx < 0 || ctx.activeActorID < 0 || nEnemies == 0) {
         snprintf(res.status, sizeof(res.status), "Нет цели (вр:%d)", nEnemies);
         return res;
     }
 
-    // Клонируем сцену один раз и кэшируем методы
-    ctx.clonedScene = callM(scene, "Clone", 0, NULL, NULL);
-    if (!ctx.clonedScene) {
-        snprintf(res.status, sizeof(res.status), "Clone=NULL");
-        return res;
-    }
-
+    // Кэшируем методы движка
     void *engCls = gApi.obj_get_class(engine);
     void *wldCls = gApi.obj_get_class(world);
-    void *scnCls = gApi.obj_get_class(ctx.clonedScene);
+    void *scnCls = gApi.obj_get_class(scene);
     ctx.m_transformForce   = gApi.cls_get_method(engCls, "TransformForce", 2);
+    ctx.m_worldSceneAdd    = gApi.cls_get_method(wldCls, "SceneAdd", 1);
+    ctx.m_worldSceneRemove = gApi.cls_get_method(wldCls, "SceneRemove", 1);
+    ctx.m_worldRunSim      = gApi.cls_get_method(wldCls, "RunSimulation", 6);
     ctx.m_worldShoot       = gApi.cls_get_method(wldCls, "Shoot", 2);
+    ctx.m_sceneClone       = gApi.cls_get_method(scnCls, "Clone", 0);
     ctx.m_sceneUpdateClone = gApi.cls_get_method(scnCls, "UpdateSimulationClone", 1);
+    ctx.m_sceneDestroy     = gApi.cls_get_method(scnCls, "Destroy", 0);
     ctx.m_sceneGetActor    = gApi.cls_get_method(scnCls, "GetActor", 1);
     ctx.m_sceneStep        = gApi.cls_get_method(scnCls, "Step", 3);
     ctx.m_sceneGetEvents   = gApi.cls_get_method(scnCls, "GetLastEvents", 0);
     ctx.m_sceneClearEvents = gApi.cls_get_method(scnCls, "ClearLastEvents", 0);
     ctx.m_scenePrepare     = gApi.cls_get_method(scnCls, "PrepareActors", 0);
 
-    void *idArg[1] = { &ctx.activeActorID };
-    void *tmpBall = callCached(ctx.m_sceneGetActor, ctx.clonedScene, idArg, NULL);
-    if (tmpBall) {
-        void *bc = gApi.obj_get_class(tmpBall);
-        ctx.m_ballGetPos = gApi.cls_get_method(bc, "get_Position", 0);
+    int32_t aid0 = ctx.activeActorID;
+    void *idArg0[1] = { &aid0 };
+    void *origBall = callCached(ctx.m_sceneGetActor, scene, idArg0, NULL);
+    if (origBall) {
+        void *bc = gApi.obj_get_class(origBall);
+        ctx.m_ballGetPos   = gApi.cls_get_method(bc, "get_Position", 0);
+        ctx.m_ballInvCache = gApi.cls_get_method(bc, "InvalidateUpdateCache", 0);
     }
 
-    // Создаём переиспользуемый ShotStartDataBase для World.Shoot
-    if (gApi.object_new && gApi.c_shotStartData && gApi.c_vec2iBase) {
-        ctx.reusableDir      = gApi.object_new(gApi.c_vec2iBase);
-        ctx.reusableSpin     = gApi.object_new(gApi.c_vec2iBase);
-        ctx.reusableShotData = gApi.object_new(gApi.c_shotStartData);
-        if (ctx.reusableShotData && ctx.reusableDir && ctx.reusableSpin) {
-            *(void **)((uint8_t *)ctx.reusableShotData + 0x10) = ctx.reusableSpin;
-            *(void **)((uint8_t *)ctx.reusableShotData + 0x18) = ctx.reusableDir;
-            *(int32_t *)((uint8_t *)ctx.reusableShotData + 0x20) = ctx.activeActorID;
-        }
-    }
+    ctx.useRunSimulation = initReusableShotData(&ctx) && (ctx.m_worldRunSim != NULL);
 
-    // Автокалибровка максимальной силы броска (проверяем, режет ли TransformForce максимум сам)
-    int32_t baseF = (gApi.cachedPowerMult > 100 && gApi.cachedPowerMult <= 200000) ? gApi.cachedPowerMult : 10000;
-    if (ctx.m_transformForce) {
-        S4Vec2Int fSmall = {0, baseF}, fHuge = {0, baseF * 20};
-        void *aS[2] = { &fSmall, unitOnTurn };
-        void *aH[2] = { &fHuge, unitOnTurn };
-        void *rS = callCached(ctx.m_transformForce, engine, aS, NULL);
-        void *rH = callCached(ctx.m_transformForce, engine, aH, NULL);
-        if (rS && rH) {
-            S4Vec2Int vS = *(S4Vec2Int *)gApi.unbox(rS);
-            S4Vec2Int vH = *(S4Vec2Int *)gApi.unbox(rH);
-            if (abs(vH.y) > abs(vS.y) && abs(vH.y) < abs(vS.y) * 10) {
-                // TransformForce сам зажимает на 100% скорости!
-                baseF = baseF * 20;
+    // Пытаемся создать ОДИН переиспользуемый клон (ускоряет поиск в 5 раз!)
+    if (ctx.m_sceneClone && ctx.m_sceneUpdateClone && ctx.m_worldSceneAdd) {
+        BOOL okC = NO;
+        void *rc = callCached(ctx.m_sceneClone, scene, NULL, &okC);
+        if (okC && rc) {
+            if (!*(void **)((uint8_t *)rc + 0x70)) {
+                *(void **)((uint8_t *)rc + 0x70) = *(void **)((uint8_t *)scene + 0x70);
+            }
+            void *aA[1] = { rc };
+            void *rID = callCached(ctx.m_worldSceneAdd, world, aA, &okC);
+            if (okC && rID) {
+                ctx.reusableClone = rc;
+                ctx.reusableCloneID = *(int32_t *)gApi.unbox(rID);
+                ctx.canReuseClone = YES;
             }
         }
     }
+
+    // Автокалибровка реальной 100% силы броска
+    S4Vec2Int actP = ctx.units[ctx.activeIdx].pos;
+    double centerAngle = atan2((double)(-actP.y), (double)(-actP.x));
+    int32_t baseF = 10000;
+    if (gLearnedMaxForce >= 1000 && gLearnedMaxForce <= 300000) baseF = gLearnedMaxForce;
+    else if (gApi.cachedPowerMult >= 1000 && gApi.cachedPowerMult <= 300000) baseF = gApi.cachedPowerMult;
     ctx.maxForceInput = (int32_t)llround((double)baseF * forceUserMult);
 
-    // Автопроверка способа запуска шара (World.Shoot vs PhysicsHelper.ApplyForce)
-    S4Vec2Int probeF = {0, ctx.maxForceInput};
-    S4Vec2Int probeTf = probeF;
-    if (ctx.m_transformForce) {
-        void *aP[2] = { &probeF, unitOnTurn };
-        void *rP = callCached(ctx.m_transformForce, engine, aP, NULL);
-        if (rP) probeTf = *(S4Vec2Int *)gApi.unbox(rP);
-    }
-    launchBallInClone(&ctx, probeTf);
-    int32_t fps = 60; uint8_t b0 = 0, b1 = 0; void *sA[3] = { &fps, &b0, &b1 };
-    for (int k = 0; k < 4; k++) callCached(ctx.m_sceneStep, ctx.clonedScene, sA, NULL);
-    if (ctx.m_sceneClearEvents) callCached(ctx.m_sceneClearEvents, ctx.clonedScene, NULL, NULL);
-    S4Vec2Int pAfter = ctx.units[ctx.activeIdx].pos;
-    if (tmpBall && ctx.m_ballGetPos) {
-        void *rp = callCached(ctx.m_ballGetPos, tmpBall, NULL, NULL);
-        if (rp) pAfter = *(S4Vec2Int *)gApi.unbox(rp);
-    }
-    if (hypot((double)(pAfter.x - ctx.units[ctx.activeIdx].pos.x),
-              (double)(pAfter.y - ctx.units[ctx.activeIdx].pos.y)) < 2.0) {
-        ctx.useApplyForceFallback = YES;
+    int dummyLen = 0;
+    S4EvalOut probe = evaluateShot(&ctx, centerAngle, 1.0, NULL, &dummyLen);
+
+    // Самопроверка переиспользования клона: сбрасывается ли позиция назад?
+    if (ctx.canReuseClone && ctx.reusableClone && ctx.m_ballGetPos) {
+        void *uA[1] = { scene };
+        callCached(ctx.m_sceneUpdateClone, ctx.reusableClone, uA, NULL);
+        void *bAfter = callCached(ctx.m_sceneGetActor, ctx.reusableClone, idArg0, NULL);
+        if (bAfter) {
+            BOOL okP = NO;
+            void *rp = callCached(ctx.m_ballGetPos, bAfter, NULL, &okP);
+            if (!okP || !rp) {
+                ctx.canReuseClone = NO;
+            } else {
+                S4Vec2Int pReset = *(S4Vec2Int *)gApi.unbox(rp);
+                if (abs(pReset.x - actP.x) > 5 || abs(pReset.y - actP.y) > 5) {
+                    ctx.canReuseClone = NO;
+                }
+            }
+        } else {
+            ctx.canReuseClone = NO;
+        }
     }
 
-    // === ЭТАП 1: Грубый поиск 360° (шаг 5°) + прицельные лучи по всем целям ===
-    double candAngles[140];
+    if (probe.travelDist < 10.0 && ctx.useRunSimulation) {
+        ctx.useRunSimulation = NO;
+        probe = evaluateShot(&ctx, centerAngle, 1.0, NULL, &dummyLen);
+    }
+    // Если мы ещё не знаем реальный maxForce от свайпа — автоподбираем реалистичный 100% пробег (~5500..9000 ед.)
+    if (gLearnedMaxForce == 0 && probe.travelDist > 10.0 && probe.travelDist < 3200.0) {
+        int32_t savedF = ctx.maxForceInput;
+        int32_t mults[3] = { 3, 6, 10 };
+        double bestDist = probe.travelDist;
+        int32_t bestF = savedF;
+        for (int mi = 0; mi < 3; mi++) {
+            ctx.maxForceInput = savedF * mults[mi];
+            S4EvalOut p2 = evaluateShot(&ctx, centerAngle, 1.0, NULL, &dummyLen);
+            if (p2.travelDist > bestDist * 1.15) {
+                bestDist = p2.travelDist;
+                bestF = ctx.maxForceInput;
+                if (bestDist >= 5500.0) break;
+            } else {
+                break; // TransformForce уже упёрся в потолок скорости
+            }
+        }
+        ctx.maxForceInput = bestF;
+    }
+
+    // === ГЕНЕРАЦИЯ БОЖЕСТВЕННЫХ КАНДИДАТОВ ===
+    double candAngles[420];
     int nCand = 0;
-    for (int deg = 0; deg < 360; deg += 5) candAngles[nCand++] = (double)deg * M_PI / 180.0;
 
-    S4Vec2Int actP = ctx.units[ctx.activeIdx].pos;
-    for (int i = 0; i < ctx.unitCount && nCand < 130; i++) {
-        if (i == ctx.activeIdx || !ctx.units[i].alive || ctx.units[i].isShared) continue;
-        double baseA = atan2((double)(ctx.units[i].pos.y - actP.y), (double)(ctx.units[i].pos.x - actP.x));
-        candAngles[nCand++] = baseA;
-        if (nCand < 138) candAngles[nCand++] = baseA + 0.08;
-        if (nCand < 139) candAngles[nCand++] = baseA - 0.08;
+    // 1. Прямые удары + тонкие резки по каждому врагу (двойные отскоки и рикошеты)
+    const double cutsDeg[11] = { 0.0, -2.2, 2.2, -5.0, 5.0, -8.5, 8.5, -13.0, 13.0, -19.0, 19.0 };
+    for (int i = 0; i < ctx.unitCount; i++) {
+        if (!ctx.units[i].isEnemy || !ctx.units[i].alive) continue;
+        double aE = atan2((double)(ctx.units[i].pos.y - actP.y), (double)(ctx.units[i].pos.x - actP.x));
+        for (int c = 0; c < 11; c++) {
+            addUniqueAngle(candAngles, &nCand, 420, aE + cutsDeg[c] * M_PI / 180.0);
+        }
     }
 
-    double topScores[4] = { -1e9, -1e9, -1e9, -1e9 };
-    double topAngles[4] = { 0, 0, 0, 0 };
+    // 2. ТОЛКНУТЬ ВРАГА В СОЮЗНИКА (фантомный шар позади врага по линии Союзник -> Враг!)
+    for (int e = 0; e < ctx.unitCount; e++) {
+        if (!ctx.units[e].isEnemy || !ctx.units[e].alive) continue;
+        double ex = (double)ctx.units[e].pos.x, ey = (double)ctx.units[e].pos.y;
+        double hitDist = (double)(ctx.units[ctx->activeIdx].radius + ctx.units[e].radius);
+        for (int a = 0; a < ctx.unitCount; a++) {
+            if (!ctx.units[a].isAlly || !ctx.units[a].alive || a == ctx.activeIdx) continue;
+            double dx = (double)ctx.units[a].pos.x - ex;
+            double dy = (double)ctx.units[a].pos.y - ey;
+            double d = hypot(dx, dy);
+            if (d > 10.0) {
+                double gx = ex - (dx / d) * hitDist;
+                double gy = ey - (dy / d) * hitDist;
+                double ang = atan2(gy - (double)actP.y, gx - (double)actP.x);
+                addUniqueAngle(candAngles, &nCand, 420, ang);
+                addUniqueAngle(candAngles, &nCand, 420, ang + 2.5 * M_PI / 180.0);
+                addUniqueAngle(candAngles, &nCand, 420, ang - 2.5 * M_PI / 180.0);
+            }
+        }
+    }
 
-    double bestScore = -1e9;
-    double bestAngle = 0.0;
+    // 3. ТОЛКНУТЬ СОЮЗНИКА ВО ВРАГА (бильярдный запуск союзника строго во врага!)
+    for (int a = 0; a < ctx.unitCount; a++) {
+        if (!ctx.units[a].isAlly || !ctx.units[a].alive || a == ctx.activeIdx) continue;
+        double ax = (double)ctx.units[a].pos.x, ay = (double)ctx.units[a].pos.y;
+        double aA = atan2(ay - (double)actP.y, ax - (double)actP.x);
+        addUniqueAngle(candAngles, &nCand, 420, aA);
+        double hitDist = (double)(ctx.units[ctx->activeIdx].radius + ctx.units[a].radius);
+        for (int e = 0; e < ctx.unitCount; e++) {
+            if (!ctx.units[e].isEnemy || !ctx.units[e].alive) continue;
+            double dx = (double)ctx.units[e].pos.x - ax;
+            double dy = (double)ctx.units[e].pos.y - ay;
+            double d = hypot(dx, dy);
+            if (d > 10.0) {
+                double gx = ax - (dx / d) * hitDist;
+                double gy = ay - (dy / d) * hitDist;
+                double ang = atan2(gy - (double)actP.y, gx - (double)actP.x);
+                addUniqueAngle(candAngles, &nCand, 420, ang);
+                addUniqueAngle(candAngles, &nCand, 420, ang + 2.5 * M_PI / 180.0);
+                addUniqueAngle(candAngles, &nCand, 420, ang - 2.5 * M_PI / 180.0);
+            }
+        }
+    }
+
+    // 4. РИКОШЕТЫ ОТ ВСЕХ 4 СТЕН (зеркальные отражения целей)
+    double effW = ctx.arenaHalfW - (double)ctx.units[ctx->activeIdx].radius;
+    double effH = ctx.arenaHalfH - (double)ctx.units[ctx->activeIdx].radius;
+    for (int i = 0; i < ctx.unitCount; i++) {
+        if (!ctx.units[i].isEnemy || !ctx.units[i].alive) continue;
+        double ex = (double)ctx.units[i].pos.x, ey = (double)ctx.units[i].pos.y;
+        double mx[4] = { -2.0 * effW - ex,  2.0 * effW - ex, ex,               ex              };
+        double my[4] = { ey,                ey,              -2.0 * effH - ey, 2.0 * effH - ey };
+        for (int w = 0; w < 4; w++) {
+            double aB = atan2(my[w] - (double)actP.y, mx[w] - (double)actP.x);
+            addUniqueAngle(candAngles, &nCand, 420, aB);
+            addUniqueAngle(candAngles, &nCand, 420, aB + 2.2 * M_PI / 180.0);
+            addUniqueAngle(candAngles, &nCand, 420, aB - 2.2 * M_PI / 180.0);
+        }
+    }
+
+    // 5. Пинбол в зазоры между парами врагов / враг+союзник
+    for (int i = 0; i < ctx.unitCount; i++) {
+        if (!ctx.units[i].isEnemy || !ctx.units[i].alive) continue;
+        for (int j = 0; j < ctx.unitCount; j++) {
+            if (j == i || j == ctx.activeIdx || !ctx.units[j].alive || ctx.units[j].isShared) continue;
+            double mx = 0.5 * ((double)ctx.units[i].pos.x + (double)ctx.units[j].pos.x);
+            double my = 0.5 * ((double)ctx.units[i].pos.y + (double)ctx.units[j].pos.y);
+            addUniqueAngle(candAngles, &nCand, 420, atan2(my - (double)actP.y, mx - (double)actP.x));
+        }
+    }
+
+    // 6. Полный круговой скан 360° (каждые 4° — ловит любые 2-3 стенные трикшоты!)
+    for (int deg = 0; deg < 360; deg += 4) {
+        addUniqueAngle(candAngles, &nCand, 420, (double)deg * M_PI / 180.0);
+    }
+
+    // === ЭТАП 1: Прогон всех кандидатов ===
+    double topScores[8];
+    double topAngles[8];
+    for (int t = 0; t < 8; t++) { topScores[t] = -1e9; topAngles[t] = 0.0; }
+
+    S4EvalOut bestEo = {0};
+    bestEo.score = -1e9;
+    double bestAngle = candAngles[0];
     double bestPower = 1.0;
-    int bestKills = 0, bestDmg = 0, bestHits = 0;
     int simCount = 0;
 
     for (int c = 0; c < nCand; c++) {
-        if (nowMs() - tStart > 280.0) break;
-        int k = 0, d = 0, h = 0;
-        double sc = evaluateShotNative(&ctx, candAngles[c], 1.0, &k, &d, &h, NULL, NULL);
+        if (c >= 90 && nowMs() - tStart > 420.0) break;
+        S4EvalOut eo = evaluateShot(&ctx, candAngles[c], 1.0, NULL, NULL);
         simCount++;
-
-        if (sc > bestScore) {
-            bestScore = sc; bestAngle = candAngles[c]; bestPower = 1.0;
-            bestKills = k; bestDmg = d; bestHits = h;
+        if (eo.score > bestEo.score) {
+            bestEo = eo;
+            bestAngle = candAngles[c];
+            bestPower = 1.0;
         }
-        // Запоминаем топ-4 различных угла (разнесённых хотя бы на 6°)
-        for (int t = 0; t < 4; t++) {
-            if (sc > topScores[t]) {
+        for (int t = 0; t < 8; t++) {
+            if (eo.score > topScores[t]) {
                 BOOL near = NO;
                 for (int prev = 0; prev < t; prev++) {
                     double diff = fabs(atan2(sin(candAngles[c] - topAngles[prev]), cos(candAngles[c] - topAngles[prev])));
-                    if (diff < 0.10) { near = YES; break; }
+                    if (diff < 0.075) { near = YES; break; }
                 }
                 if (!near) {
-                    for (int s = 3; s > t; s--) { topScores[s] = topScores[s-1]; topAngles[s] = topAngles[s-1]; }
-                    topScores[t] = sc; topAngles[t] = candAngles[c];
+                    for (int s = 7; s > t; s--) { topScores[s] = topScores[s-1]; topAngles[s] = topAngles[s-1]; }
+                    topScores[t] = eo.score;
+                    topAngles[t] = candAngles[c];
                 }
                 break;
             }
         }
     }
 
-    // === ЭТАП 2: Точная доводка вокруг топ-4 углов (шаг 0.7° и 2 уровня силы) ===
-    const double refinePowers[2] = { 1.0, 0.76 };
-    for (int t = 0; t < 4; t++) {
+    // === ЭТАП 2: Точная доводка Топ-8 пиков (±3° шаг 0.6° и 3 силы броска) ===
+    const double powers[3] = { 1.0, 0.78, 0.56 };
+    for (int t = 0; t < 8; t++) {
         if (topScores[t] <= -1e8) continue;
-        for (int step = -5; step <= 5; step++) {
-            if (nowMs() - tStart > 450.0) break;
-            double ang = topAngles[t] + (double)step * (0.7 * M_PI / 180.0);
-            for (int pi = 0; pi < 2; pi++) {
-                if (step == 0 && pi == 0) continue;
-                int k = 0, d = 0, h = 0;
-                double sc = evaluateShotNative(&ctx, ang, refinePowers[pi], &k, &d, &h, NULL, NULL);
+        for (int st = -5; st <= 5; st++) {
+            if (nowMs() - tStart > 650.0) break;
+            double ang = topAngles[t] + (double)st * (0.6 * M_PI / 180.0);
+            int pMax = (t < 4 && abs(st) <= 2) ? 3 : 1;
+            for (int pi = 0; pi < pMax; pi++) {
+                if (st == 0 && pi == 0) continue;
+                S4EvalOut eo = evaluateShot(&ctx, ang, powers[pi], NULL, NULL);
                 simCount++;
-                if (sc > bestScore) {
-                    bestScore = sc; bestAngle = ang; bestPower = refinePowers[pi];
-                    bestKills = k; bestDmg = d; bestHits = h;
+                if (eo.score > bestEo.score) {
+                    bestEo = eo;
+                    bestAngle = ang;
+                    bestPower = powers[pi];
                 }
             }
         }
     }
 
-    // === ЭТАП 3: Сверхточная микро-доводка ±0.6° с шагом 0.2° ===
-    double centerA = bestAngle;
-    for (int step = -3; step <= 3; step++) {
-        if (step == 0 || nowMs() - tStart > 520.0) continue;
-        double ang = centerA + (double)step * (0.2 * M_PI / 180.0);
-        int k = 0, d = 0, h = 0;
-        double sc = evaluateShotNative(&ctx, ang, bestPower, &k, &d, &h, NULL, NULL);
+    // === ЭТАП 3: Хирургическая микро-доводка ±0.9° (шаг 0.15°) + фильтр стабильности ===
+    double microAngles[13];
+    S4EvalOut microEos[13];
+    int mCnt = 0;
+    double centerBest = bestAngle;
+    for (int st = -6; st <= 6; st++) {
+        if (nowMs() - tStart > 760.0) break;
+        double ang = centerBest + (double)st * (0.15 * M_PI / 180.0);
+        microAngles[mCnt] = ang;
+        microEos[mCnt] = evaluateShot(&ctx, ang, bestPower, NULL, NULL);
         simCount++;
-        if (sc > bestScore) {
-            bestScore = sc; bestAngle = ang;
-            bestKills = k; bestDmg = d; bestHits = h;
+        mCnt++;
+    }
+    if (mCnt >= 3) {
+        double bestRobust = -1e9;
+        for (int i = 0; i < mCnt; i++) {
+            double left  = (i > 0) ? microEos[i - 1].score : microEos[i].score;
+            double right = (i + 1 < mCnt) ? microEos[i + 1].score : microEos[i].score;
+            double robust = microEos[i].score * 0.74 + (left + right) * 0.13;
+            if (robust > bestRobust) {
+                bestRobust = robust;
+                bestEo = microEos[i];
+                bestAngle = microAngles[i];
+            }
         }
     }
 
-    // Финальный прогон лучшего хода для записи точной траектории
-    evaluateShotNative(&ctx, bestAngle, bestPower, &bestKills, &bestDmg, &bestHits, res.path, &res.pathLen);
-    callM(ctx.clonedScene, "Destroy", 0, NULL, NULL);
+    // Гарантированный fallback: никогда не бить в пустую стену на 0°
+    if (bestEo.enemyHits == 0 && bestEo.score < 5.0) {
+        double bestTargetMetric = -1e9;
+        for (int i = 0; i < ctx.unitCount; i++) {
+            if (!ctx.units[i].isEnemy || !ctx.units[i].alive) continue;
+            double d = hypot((double)(ctx.units[i].pos.x - actP.x), (double)(ctx.units[i].pos.y - actP.y));
+            double m = 10000.0 / (double)(ctx.units[i].hp + 10) - d * 0.02;
+            if (m > bestTargetMetric) {
+                bestTargetMetric = m;
+                bestAngle = atan2((double)(ctx.units[i].pos.y - actP.y), (double)(ctx.units[i].pos.x - actP.x));
+                bestPower = 1.0;
+            }
+        }
+    }
+
+    // Финальный прогон победителя с записью точной траектории
+    S4EvalOut finalEo = evaluateShot(&ctx, bestAngle, bestPower, res.path, &res.pathLen);
+
+    // Освобождаем переиспользуемый клон
+    if (ctx.reusableCloneID >= 0 && ctx.m_worldSceneRemove) {
+        void *remArg[1] = { &ctx.reusableCloneID };
+        callCached(ctx.m_worldSceneRemove, world, remArg, NULL);
+    }
+    if (ctx.reusableClone && ctx.m_sceneDestroy) {
+        callCached(ctx.m_sceneDestroy, ctx.reusableClone, NULL, NULL);
+    }
 
     res.ok = YES;
     res.bestAngle = bestAngle;
     res.bestPower = bestPower;
-    res.bestScore = bestScore;
-    res.kills = bestKills;
-    res.totalDmg = bestDmg;
-    res.enemyHits = bestHits;
+    res.bestScore = finalEo.score;
+    res.targetForceMag = (int32_t)llround((double)ctx.maxForceInput * bestPower);
+    res.kills = finalEo.kills;
+    res.totalDmg = finalEo.totalDmg;
+    res.enemyHits = finalEo.enemyHits;
+    res.allyComboHits = finalEo.allyComboHits;
     res.simCount = simCount;
     res.ownerIdx = ownerIdx;
     res.activeIdx = ctx.activeIdx;
     res.unitCount = ctx.unitCount;
     memcpy(res.units, ctx.units, sizeof(res.units));
+    memcpy(res.killedMask, finalEo.killedMask, sizeof(res.killedMask));
+    memcpy(res.hitMask, finalEo.hitMask, sizeof(res.hitMask));
+    memcpy(res.allyComboMask, finalEo.allyComboMask, sizeof(res.allyComboMask));
 
     double elapsed = nowMs() - tStart;
-    snprintf(res.status, sizeof(res.status), "%s | Уб:%d Ур:%d | %dсл %.0fмс",
-             ctx.units[ctx.activeIdx].key, bestKills, bestDmg, simCount, elapsed);
+    snprintf(res.status, sizeof(res.status), "%s | Уб:%d Ур:%d С:%d | %dсл %.0fмс",
+             ctx.units[ctx.activeIdx].key, finalEo.kills, finalEo.totalDmg, finalEo.allyComboHits, simCount, elapsed);
     return res;
 }
 
-// ================= ЭМУЛЯЦИЯ КАСАНИЙ И ИНТЕРФЕЙС =================
+// ================= ЭМУЛЯЦИЯ КАСАНИЙ С ЗАМКНУТОЙ ДОВОДКОЙ (CLOSED-LOOP) =================
 @interface S4FakeTouch : UITouch
 @property (nonatomic, assign) CGPoint s4Loc;
 @property (nonatomic, assign) CGPoint s4Prev;
@@ -1112,6 +1659,8 @@ static S4MoveResult computeGodMove(double forceUserMult) {
 @property (nonatomic, strong) S4PassView *overlay;
 @property (nonatomic, strong) CAShapeLayer *pathLayer;
 @property (nonatomic, strong) CAShapeLayer *dotLayer;
+@property (nonatomic, strong) CAShapeLayer *killLayer;
+@property (nonatomic, strong) CAShapeLayer *allyLayer;
 @property (nonatomic, strong) UIButton *goBtn;
 @property (nonatomic, strong) UIButton *lineBtn;
 @property (nonatomic, strong) UIButton *cfgBtn;
@@ -1142,7 +1691,7 @@ static IMP gOrigSendEvent = NULL;
     if (self = [super init]) {
         _autoPlay = NO;
         _lastAutoTurnID = -999;
-        float saved = [[NSUserDefaults standardUserDefaults] floatForKey:@"s4_god_force"];
+        float saved = [[NSUserDefaults standardUserDefaults] floatForKey:@"s4_god_force_v3"];
         _forceMult = (saved >= 0.3f && saved <= 5.0f) ? (double)saved : 1.0;
     }
     return self;
@@ -1176,6 +1725,18 @@ static IMP gOrigSendEvent = NULL;
     self.pathLayer.lineJoin = kCALineJoinRound;
     [self.overlay.layer addSublayer:self.pathLayer];
 
+    self.killLayer = [CAShapeLayer layer];
+    self.killLayer.fillColor = [UIColor colorWithRed:1.0 green:0.15 blue:0.15 alpha:0.25].CGColor;
+    self.killLayer.strokeColor = [UIColor colorWithRed:1.0 green:0.2 blue:0.2 alpha:0.95].CGColor;
+    self.killLayer.lineWidth = 2.6;
+    [self.overlay.layer addSublayer:self.killLayer];
+
+    self.allyLayer = [CAShapeLayer layer];
+    self.allyLayer.fillColor = [UIColor colorWithRed:0.1 green:0.85 blue:1.0 alpha:0.20].CGColor;
+    self.allyLayer.strokeColor = [UIColor colorWithRed:0.1 green:0.88 blue:1.0 alpha:0.95].CGColor;
+    self.allyLayer.lineWidth = 2.4;
+    [self.overlay.layer addSublayer:self.allyLayer];
+
     self.dotLayer = [CAShapeLayer layer];
     self.dotLayer.fillColor = [UIColor colorWithRed:1.0 green:0.85 blue:0.1 alpha:0.95].CGColor;
     self.dotLayer.strokeColor = [UIColor blackColor].CGColor;
@@ -1201,14 +1762,14 @@ static IMP gOrigSendEvent = NULL;
     self.cfgBtn.layer.cornerRadius = 15;
     [self.overlay addSubview:self.cfgBtn];
 
-    self.statusLbl = [[UILabel alloc] initWithFrame:CGRectMake(w - 230, 86, 216, 20)];
-    self.statusLbl.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.78];
+    self.statusLbl = [[UILabel alloc] initWithFrame:CGRectMake(w - 266, 86, 252, 20)];
+    self.statusLbl.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.84];
     self.statusLbl.textColor = [UIColor colorWithRed:0.45 green:1.0 blue:0.55 alpha:1.0];
-    self.statusLbl.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightMedium];
+    self.statusLbl.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightMedium];
     self.statusLbl.textAlignment = NSTextAlignmentCenter;
     self.statusLbl.layer.cornerRadius = 6;
     self.statusLbl.clipsToBounds = YES;
-    self.statusLbl.text = @"GOD-AI (Native Physics)";
+    self.statusLbl.text = @"GOD-AI v3 (Full Combo)";
     [self.overlay addSubview:self.statusLbl];
 
     self.panel = [[UIView alloc] initWithFrame:CGRectMake(w - 216, 112, 202, 108)];
@@ -1236,14 +1797,18 @@ static IMP gOrigSendEvent = NULL;
     [self.panel addSubview:[self mkBtn:@"Скрыть линию" frame:CGRectMake(10, 78, 182, 22)
                                    sel:@selector(clearLines) bg:[UIColor colorWithWhite:0.18 alpha:1.0]]];
 
-    // Таймер авто-боя (если включён)
     [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *t) {
         [self autoPlayTick];
     }];
 }
 
 - (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
-- (void)clearLines { self.pathLayer.path = NULL; self.dotLayer.path = NULL; }
+- (void)clearLines {
+    self.pathLayer.path = NULL;
+    self.dotLayer.path  = NULL;
+    self.killLayer.path = NULL;
+    self.allyLayer.path = NULL;
+}
 
 - (void)toggleAutoPlay {
     self.autoPlay = !self.autoPlay;
@@ -1257,7 +1822,7 @@ static IMP gOrigSendEvent = NULL;
 - (void)forcePlus  { self.forceMult = fmin(4.00, self.forceMult + 0.15); [self saveForce]; }
 - (void)saveForce {
     self.forceLbl.text = [NSString stringWithFormat:@"Сила: %.0f%%", self.forceMult * 100.0];
-    [[NSUserDefaults standardUserDefaults] setFloat:(float)self.forceMult forKey:@"s4_god_force"];
+    [[NSUserDefaults standardUserDefaults] setFloat:(float)self.forceMult forKey:@"s4_god_force_v3"];
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
@@ -1300,7 +1865,7 @@ static IMP gOrigSendEvent = NULL;
 - (void)executeMoveWithSwipe:(BOOL)doSwipe {
     if (self.busy || !self.gameWindow) return;
     self.busy = YES;
-    self.statusLbl.text = @"Считаю родную физику...";
+    self.statusLbl.text = @"Считаю God-Mode...";
 
     dispatch_async(dispatch_get_main_queue(), ^{
         S4MoveResult res = computeGodMove(self.forceMult);
@@ -1324,35 +1889,58 @@ static IMP gOrigSendEvent = NULL;
 
 - (void)drawResult:(S4MoveResult)res proj:(S4Proj)proj {
     [self clearLines];
-    if (res.pathLen < 2) return;
-
     UIBezierPath *bp = [UIBezierPath bezierPath];
     UIBezierPath *dp = [UIBezierPath bezierPath];
-    for (int i = 0; i < res.pathLen; i++) {
-        CGPoint pt = physToScreen(proj, res.path[i]);
-        if (i == 0) {
-            [bp moveToPoint:pt];
-            [dp appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pt.x - 5, pt.y - 5, 10, 10)]];
-        } else {
-            [bp addLineToPoint:pt];
-        }
-        if (i == res.pathLen - 1) {
-            [dp appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pt.x - 6, pt.y - 6, 12, 12)]];
+    UIBezierPath *kp = [UIBezierPath bezierPath];
+    UIBezierPath *ap = [UIBezierPath bezierPath];
+
+    if (res.pathLen >= 2) {
+        for (int i = 0; i < res.pathLen; i++) {
+            CGPoint pt = physToScreen(proj, res.path[i]);
+            if (i == 0) {
+                [bp moveToPoint:pt];
+                [dp appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pt.x - 5, pt.y - 5, 10, 10)]];
+            } else {
+                [bp addLineToPoint:pt];
+            }
+            if (i == res.pathLen - 1) {
+                [dp appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pt.x - 6, pt.y - 6, 12, 12)]];
+            }
         }
     }
+
+    for (int i = 0; i < res.unitCount; i++) {
+        if (!res.units[i].alive) continue;
+        if (res.units[i].isEnemy && (res.hitMask[i] || res.killedMask[i])) {
+            CGPoint ep = physToScreen(proj, res.units[i].pos);
+            CGFloat r = res.killedMask[i] ? 22.0 : 16.0;
+            [kp appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(ep.x - r, ep.y - r, r * 2, r * 2)]];
+            if (res.killedMask[i]) {
+                [kp moveToPoint:CGPointMake(ep.x - 9, ep.y - 9)];
+                [kp addLineToPoint:CGPointMake(ep.x + 9, ep.y + 9)];
+                [kp moveToPoint:CGPointMake(ep.x + 9, ep.y - 9)];
+                [kp addLineToPoint:CGPointMake(ep.x - 9, ep.y + 9)];
+            }
+        } else if (res.units[i].isAlly && res.allyComboMask[i]) {
+            CGPoint pp = physToScreen(proj, res.units[i].pos);
+            [ap appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pp.x - 19, pp.y - 19, 38, 38)]];
+        }
+    }
+
     self.pathLayer.path = bp.CGPath;
-    self.dotLayer.path = dp.CGPath;
+    self.dotLayer.path  = dp.CGPath;
+    self.killLayer.path = kp.CGPath;
+    self.allyLayer.path = ap.CGPath;
 }
 
 - (void)performPreciseSwipe:(S4MoveResult)res proj:(S4Proj)proj {
     UIView *targetView = self.gameView ?: [self findUnityViewIn:self.gameWindow] ?: self.gameWindow.rootViewController.view;
     if (!targetView) { self.busy = NO; return; }
 
-    // Вычисляем точный экранный вектор запуска через проекцию камеры
     S4Vec2Int p0 = res.units[res.activeIdx].pos;
     S4Vec2Int p1 = {
-        p0.x + (int32_t)llround(cos(res.bestAngle) * 800.0),
-        p0.y + (int32_t)llround(sin(res.bestAngle) * 800.0)
+        p0.x + (int32_t)llround(cos(res.bestAngle) * 1000.0),
+        p0.y + (int32_t)llround(sin(res.bestAngle) * 1000.0)
     };
     CGPoint s0 = physToScreen(proj, p0);
     CGPoint s1 = physToScreen(proj, p1);
@@ -1367,10 +1955,17 @@ static IMP gOrigSendEvent = NULL;
     dx /= len; dy /= len;
 
     CGRect b = self.gameWindow.bounds;
-    CGPoint startPt = CGPointMake(b.size.width * 0.5, b.size.height * 0.50);
-    // Натяжение рогатки: тянем строго в противоположную сторону
-    CGFloat pull = (CGFloat)(128.0 * res.bestPower);
-    CGPoint endPt = CGPointMake(startPt.x - (CGFloat)dx * pull, startPt.y - (CGFloat)dy * pull);
+    CGFloat minX = 24.0, maxX = b.size.width - 24.0;
+    CGFloat minY = 135.0, maxY = b.size.height - 170.0;
+    CGFloat cx = b.size.width * 0.5;
+    CGFloat cy = b.size.height * 0.50;
+    __block CGFloat pull = (CGFloat)(165.0 * res.bestPower);
+
+    CGPoint startPt = CGPointMake(cx + (CGFloat)dx * pull * 0.45, cy + (CGFloat)dy * pull * 0.45);
+    startPt.x = fmin(fmax(startPt.x, minX + 10.0), maxX - 10.0);
+    startPt.y = fmin(fmax(startPt.y, minY + 10.0), maxY - 10.0);
+
+    __block CGPoint dragVec = CGPointMake((CGFloat)(-dx * pull), (CGFloat)(-dy * pull));
 
     S4FakeTouch *t = [S4FakeTouch new];
     t.s4Win = self.gameWindow; t.s4View = targetView;
@@ -1384,24 +1979,74 @@ static IMP gOrigSendEvent = NULL;
     [targetView touchesBegan:set withEvent:ev];
 
     __block int step = 0;
-    int total = 14;
-    [NSTimer scheduledTimerWithTimeInterval:0.022 repeats:YES block:^(NSTimer *timer) {
+    const int rampSteps = 8;
+    const int tuneSteps = 10; // Шаги замкнутой самодоводки по реальному currentTurnInput.force!
+    const int totalSteps = rampSteps + tuneSteps;
+    double targetAngle = res.bestAngle;
+    double targetPower = res.bestPower;
+
+    [NSTimer scheduledTimerWithTimeInterval:0.020 repeats:YES block:^(NSTimer *timer) {
         step++;
-        CGFloat f = (CGFloat)step / (CGFloat)total;
-        t.s4Prev = t.s4Loc;
-        t.s4Loc = CGPointMake(startPt.x + (endPt.x - startPt.x) * f,
-                              startPt.y + (endPt.y - startPt.y) * f);
-        t.s4Time = CACurrentMediaTime();
-        ev.s4Time = t.s4Time;
-        if (step < total) {
+        if (step <= rampSteps) {
+            CGFloat f = (CGFloat)step / (CGFloat)rampSteps;
+            CGPoint nextPt = CGPointMake(startPt.x + dragVec.x * f, startPt.y + dragVec.y * f);
+            nextPt.x = fmin(fmax(nextPt.x, minX), maxX);
+            nextPt.y = fmin(fmax(nextPt.y, minY), maxY);
+            t.s4Prev = t.s4Loc;
+            t.s4Loc = nextPt;
             t.s4Phase = UITouchPhaseMoved;
+            t.s4Time = CACurrentMediaTime();
+            ev.s4Time = t.s4Time;
+            [targetView touchesMoved:set withEvent:ev];
+        } else if (step < totalSteps) {
+            // Замкнутая самодоводка: читаем живой вектор силы игры и докручиваем до <0.3°!
+            S4Vec2Int liveF = {0, 0};
+            if (readLiveAimForce(&liveF)) {
+                double liveAng = atan2((double)liveF.y, (double)liveF.x);
+                double errAng = atan2(sin(targetAngle - liveAng), cos(targetAngle - liveAng));
+
+                // В экранных координатах (+Y вниз) поворот физ. угла на +errAng = поворот экрана на -errAng
+                double rot = -errAng * 0.72;
+                double cr = cos(rot), sr = sin(rot);
+                CGFloat vx = t.s4Loc.x - startPt.x;
+                CGFloat vy = t.s4Loc.y - startPt.y;
+                CGFloat nx = (CGFloat)(vx * cr - vy * sr);
+                CGFloat ny = (CGFloat)(vx * sr + vy * cr);
+
+                // Если сила не 100%, подгоняем и длину натяжения
+                if (targetPower < 0.98 && gLearnedMaxForce > 500) {
+                    double liveMag = hypot((double)liveF.x, (double)liveF.y);
+                    double wantMag = (double)gLearnedMaxForce * targetPower;
+                    if (liveMag > 10.0) {
+                        double ratio = fmin(fmax(wantMag / liveMag, 0.85), 1.15);
+                        nx *= (CGFloat)(1.0 + (ratio - 1.0) * 0.55);
+                        ny *= (CGFloat)(1.0 + (ratio - 1.0) * 0.55);
+                    }
+                }
+
+                CGPoint nextPt = CGPointMake(startPt.x + nx, startPt.y + ny);
+                nextPt.x = fmin(fmax(nextPt.x, minX), maxX);
+                nextPt.y = fmin(fmax(nextPt.y, minY), maxY);
+                t.s4Prev = t.s4Loc;
+                t.s4Loc = nextPt;
+
+                // Если уже попали идеально (< 0.25°), не ждём оставшиеся тики — сразу бьём!
+                if (fabs(errAng) < 0.0045 && step >= rampSteps + 3) {
+                    step = totalSteps - 1;
+                }
+            }
+            t.s4Phase = UITouchPhaseMoved;
+            t.s4Time = CACurrentMediaTime();
+            ev.s4Time = t.s4Time;
             [targetView touchesMoved:set withEvent:ev];
         } else {
             t.s4Phase = UITouchPhaseEnded;
+            t.s4Time = CACurrentMediaTime();
+            ev.s4Time = t.s4Time;
             [targetView touchesEnded:set withEvent:ev];
             [timer invalidate];
             self.busy = NO;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [self clearLines];
             });
         }
