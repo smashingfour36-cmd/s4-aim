@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   dump:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Download files from Release v1
         env:
@@ -26,7 +27,7 @@ jobs:
       - name: Analyze UnityFramework and Metadata v39
         shell: python3 {0}
         run: |
-          import os, re, shutil, struct, subprocess
+          import os, re, shutil, struct
 
           def find_largest(name):
               found = []
@@ -40,6 +41,102 @@ jobs:
               found.sort(reverse=True)
               return found[0][1] if found else None
 
+          def parse_export_trie(buf):
+              def read_uleb(pos):
+                  res, shift = 0, 0
+                  while pos < len(buf):
+                      b = buf[pos]; pos += 1
+                      res |= (b & 0x7F) << shift
+                      if (b & 0x80) == 0:
+                          break
+                      shift += 7
+                  return res, pos
+
+              exports = []
+              if not buf:
+                  return exports
+              stack = [(0, b"")]
+              visited = 0
+              while stack and visited < 500000:
+                  pos, prefix = stack.pop()
+                  visited += 1
+                  if pos >= len(buf):
+                      continue
+                  term_size, p = read_uleb(pos)
+                  if term_size > 0:
+                      exports.append(prefix.decode("utf-8", errors="ignore"))
+                      p += term_size
+                  if p >= len(buf):
+                      continue
+                  child_count = buf[p]; p += 1
+                  for _ in range(child_count):
+                      end = buf.find(b"\x00", p)
+                      if end < 0:
+                          break
+                      edge = buf[p:end]
+                      p = end + 1
+                      child_off, p = read_uleb(p)
+                      stack.append((child_off, prefix + edge))
+              return exports
+
+          def parse_macho(data):
+              if len(data) < 32:
+                  return "too_small", None, [], []
+              magic = struct.unpack_from("<I", data, 0)[0]
+              # Handle FAT Mach-O
+              if magic == 0xBEBAFECA:
+                  nfat = struct.unpack_from(">I", data, 4)[0]
+                  slice_off, slice_sz = 0, len(data)
+                  for i in range(min(nfat, 16)):
+                      cputype, _, off, sz, _ = struct.unpack_from(">IIIII", data, 8 + i * 20)
+                      slice_off, slice_sz = off, sz
+                      if cputype == 0x0100000C:  # ARM64
+                          break
+                  data = data[slice_off:slice_off + slice_sz]
+                  magic = struct.unpack_from("<I", data, 0)[0]
+
+              if magic != 0xFEEDFACF:
+                  return f"unknown_magic_0x{magic:08X}", None, [], []
+
+              _, cputype, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
+              off = 32
+              cryptid = None
+              sym_exports = []
+              trie_exports = []
+
+              for _ in range(ncmds):
+                  if off + 8 > len(data):
+                      break
+                  cmd, cmdsize = struct.unpack_from("<II", data, off)
+                  if cmdsize < 8:
+                      break
+                  if cmd == 0x2C and off + 24 <= len(data):  # LC_ENCRYPTION_INFO_64
+                      _, _, cryptid = struct.unpack_from("<3I", data, off + 8)
+                  elif cmd == 0x2 and off + 24 <= len(data):  # LC_SYMTAB
+                      symoff, nsyms, stroff, strsize = struct.unpack_from("<4I", data, off + 8)
+                      strtab = data[stroff:stroff + strsize]
+                      for s_i in range(min(nsyms, 300000)):
+                          p = symoff + s_i * 16
+                          if p + 16 > len(data):
+                              break
+                          n_strx, n_type = struct.unpack_from("<IB", data, p)
+                          if (n_type & 0x01) and (n_type & 0x0E) != 0 and n_strx < len(strtab):
+                              end = strtab.find(b"\x00", n_strx)
+                              if end > n_strx:
+                                  sym_exports.append(strtab[n_strx:end].decode("utf-8", errors="ignore"))
+                  elif cmd in (0x22, 0x80000022) and off + 48 <= len(data):  # LC_DYLD_INFO(_ONLY)
+                      exp_off, exp_sz = struct.unpack_from("<2I", data, off + 40)
+                      if exp_sz > 0 and exp_off + exp_sz <= len(data):
+                          trie_exports.extend(parse_export_trie(data[exp_off:exp_off + exp_sz]))
+                  elif cmd == 0x80000033 and off + 16 <= len(data):  # LC_DYLD_EXPORTS_TRIE
+                      exp_off, exp_sz = struct.unpack_from("<2I", data, off + 8)
+                      if exp_sz > 0 and exp_off + exp_sz <= len(data):
+                          trie_exports.extend(parse_export_trie(data[exp_off:exp_off + exp_sz]))
+                  off += cmdsize
+
+              info = f"Mach-O 64-bit cputype=0x{cputype:X} filetype={filetype} ncmds={ncmds}"
+              return info, cryptid, sym_exports, trie_exports
+
           bin_path = find_largest("UnityFramework")
           meta_path = find_largest("global-metadata.dat")
           if not bin_path or not meta_path:
@@ -47,34 +144,37 @@ jobs:
 
           shutil.copy2(bin_path, "input/UnityFramework")
           shutil.copy2(meta_path, "input/global-metadata.dat")
+          print("Files copied, reading...", flush=True)
 
           with open("input/UnityFramework", "rb") as f:
               bin_data = f.read()
           with open("input/global-metadata.dat", "rb") as f:
               meta_data = f.read()
 
-          file_out = subprocess.run(["file", "input/UnityFramework"], capture_output=True, text=True).stdout.strip()
-          nm_res = subprocess.run(["nm", "-gU", "input/UnityFramework"], capture_output=True, text=True)
-          nm_lines = [ln for ln in nm_res.stdout.splitlines() if ln.strip()]
-          il2cpp_syms = [ln for ln in nm_lines if "il2cpp" in ln.lower()]
-
+          macho_info, cryptid, sym_exp, trie_exp = parse_macho(bin_data)
+          all_exp = sorted(set(sym_exp + trie_exp))
+          il2cpp_exp = [s for s in all_exp if "il2cpp" in s.lower()]
+          raw_il2cpp = sorted(set(m.decode("ascii", errors="ignore") for m in re.findall(rb'il2cpp_[A-Za-z0-9_]{3,60}', bin_data)))
           u_vers = sorted(set(m.decode() for m in re.findall(rb'(?:202[0-9]|6000)\.[0-9]+\.[0-9]+[a-z][0-9]+', bin_data)))
           vals = struct.unpack_from("<32I", meta_data, 0)
 
           with open("out/unity_info.txt", "w", encoding="utf-8") as out:
-              out.write(f"FILE: {file_out}\n")
+              out.write(f"MACHO: {macho_info}\n")
+              out.write(f"CRYPTID (0=decrypted): {cryptid}\n")
               out.write(f"UnityFramework size: {len(bin_data)}\n")
               out.write(f"global-metadata.dat size: {len(meta_data)}\n")
               out.write(f"Unity versions found: {u_vers[:10]}\n")
-              out.write(f"Total exported symbols (nm -gU): {len(nm_lines)}\n")
-              out.write(f"IL2CPP exported symbols: {len(il2cpp_syms)}\n")
-              for s in il2cpp_syms[:120]:
+              out.write(f"Total exports (symtab={len(sym_exp)}, trie={len(trie_exp)}): {len(all_exp)}\n")
+              out.write(f"IL2CPP exported symbols: {len(il2cpp_exp)}\n")
+              for s in il2cpp_exp[:150]:
+                  out.write("  " + s + "\n")
+              out.write(f"\nRaw il2cpp_* strings in binary: {len(raw_il2cpp)}\n")
+              for s in raw_il2cpp[:120]:
                   out.write("  " + s + "\n")
               out.write("\nMETADATA HEADER (first 32 uint32):\n")
               for i in range(0, 32, 2):
                   out.write(f"  [{i:02d}] 0x{vals[i]:08X} ({vals[i]})   [{i+1:02d}] 0x{vals[i+1]:08X} ({vals[i+1]})\n")
 
-          # Extract readable identifiers from global-metadata.dat
           str_off, str_sz = vals[6], vals[7]
           if 0 < str_off < len(meta_data) and 0 < str_sz and str_off + str_sz <= len(meta_data):
               raw_names = meta_data[str_off:str_off + str_sz].split(b"\x00")
@@ -94,67 +194,7 @@ jobs:
               for n in matched[:6000]:
                   out.write(n + "\n")
 
-          print(f"OK! Unity={u_vers[:2]}, il2cpp_exports={len(il2cpp_syms)}, matched_strings={len(matched)}")
-
-      - name: Try Cpp2IL (optional)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: python3 {0}
-        continue-on-error: true
-        run: |
-          import json, os, re, stat, subprocess, urllib.request, zipfile
-
-          log = []
-          try:
-              req = urllib.request.Request(
-                  "https://api.github.com/repos/SamboyCoding/Cpp2IL/releases",
-                  headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "User-Agent": "GitHubActions"}
-              )
-              rels = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
-              url, name = None, None
-              for r in rels[:6]:
-                  for a in r.get("assets", []):
-                      n = a["name"].lower()
-                      if ("osx" in n or "macos" in n) and not n.endswith(".pdb"):
-                          url, name = a["browser_download_url"], a["name"]
-                          break
-                  if url:
-                      break
-              log.append(f"Asset: {name} -> {url}")
-              if url:
-                  urllib.request.urlretrieve(url, "cpp2il_dl")
-                  exe = "cpp2il_dl"
-                  if name.endswith(".zip"):
-                      with zipfile.ZipFile("cpp2il_dl") as zf:
-                          zf.extractall("cpp2il_dir")
-                      for root, _, files in os.walk("cpp2il_dir"):
-                          for fn in files:
-                              if fn.lower().startswith("cpp2il"):
-                                  exe = os.path.join(root, fn)
-                                  break
-                  os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
-                  with open("out/unity_info.txt") as f:
-                      m = re.search(r'(?:202[0-9]|6000)\.[0-9]+\.[0-9]+', f.read())
-                  u_ver = m.group(0) if m else "6000.0.0"
-                  os.makedirs("out/cpp2il", exist_ok=True)
-                  cmd = [
-                      f"./{exe}" if not exe.startswith("/") else exe,
-                      "--game-path=input",
-                      "--force-binary-path=input/UnityFramework",
-                      "--force-metadata-path=input/global-metadata.dat",
-                      f"--force-unity-version={u_ver}",
-                      "--output-to=out/cpp2il",
-                  ]
-                  res = subprocess.run(cmd, capture_output=True, text=True)
-                  log.append(f"CMD: {' '.join(cmd)}")
-                  log.append(f"RC: {res.returncode}")
-                  log.append(res.stdout[-4000:])
-                  log.append(res.stderr[-4000:])
-          except Exception as e:
-              log.append(f"Exception: {e}")
-
-          with open("out/cpp2il_log.txt", "w", encoding="utf-8") as f:
-              f.write("\n".join(log))
+          print(f"DONE! cryptid={cryptid}, Unity={u_vers[:2]}, il2cpp_exp={len(il2cpp_exp)}, raw_il2cpp={len(raw_il2cpp)}, matched={len(matched)}", flush=True)
 
       - name: Upload S4-Info
         uses: actions/upload-artifact@v4
