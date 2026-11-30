@@ -1,12 +1,17 @@
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach/mach_time.h>
 #import <stdint.h>
 #import <string.h>
+#import <stdlib.h>
 #import <math.h>
 
+// ================= IL2CPP API =================
 typedef struct { int32_t x; int32_t y; } S4Vec2Int;
+typedef struct { float x; float y; float z; } S4Vec3;
 
 typedef void *(*fn_domain_get)(void);
 typedef void *(*fn_thread_attach)(void *domain);
@@ -16,17 +21,14 @@ typedef const char *(*fn_image_get_name)(void *image);
 typedef void *(*fn_class_from_name)(void *image, const char *ns, const char *name);
 typedef void *(*fn_obj_get_class)(void *obj);
 typedef const char *(*fn_cls_get_name)(void *klass);
-typedef void *(*fn_cls_get_type)(void *klass);
-typedef void *(*fn_type_get_object)(void *type);
 typedef void *(*fn_cls_get_method)(void *klass, const char *name, int argsCount);
 typedef void *(*fn_cls_get_field)(void *klass, const char *name);
 typedef void (*fn_field_get_value)(void *obj, void *field, void *value);
-typedef void (*fn_field_static_get)(void *field, void *value);
 typedef void *(*fn_runtime_invoke)(void *method, void *obj, void **params, void **exc);
 typedef void *(*fn_object_unbox)(void *obj);
 typedef void *(*fn_object_new)(void *klass);
 
-static struct {
+typedef struct {
     fn_domain_get domain_get;
     fn_thread_attach thread_attach;
     fn_domain_get_assemblies get_assemblies;
@@ -35,26 +37,27 @@ static struct {
     fn_class_from_name cls_from_name;
     fn_obj_get_class obj_get_class;
     fn_cls_get_name cls_get_name;
-    fn_cls_get_type cls_get_type;
-    fn_type_get_object type_get_object;
     fn_cls_get_method cls_get_method;
     fn_cls_get_field cls_get_field;
     fn_field_get_value field_get_value;
-    fn_field_static_get field_static_get;
     fn_runtime_invoke invoke;
     fn_object_unbox unbox;
     fn_object_new object_new;
+
     void *m_getEngine;
-    void *m_findObjByType;
-    void *c_mtv;
-    void *c_rmc;
-    void *c_shotStart;
-    void *m_shotCtor;
-    void *c_vec2i;
+    void *m_physToView;
+    void *m_camGetMain;
+    void *m_camGetAll;
+    void *m_camWorldToScreen;
+    void *m_scrW;
+    void *m_scrH;
+    void *c_shotStartData;
+    void *m_shotStartCtor;
+    void *c_vec2iBase;
     void *m_vec2iCtor;
-    int32_t pMultMtv;
-    int32_t pMultRmc;
-} gA = {0};
+} IL2API;
+
+static IL2API gApi = {0};
 
 static double nowMs(void) {
     static mach_timebase_info_data_t tb = {0};
@@ -62,395 +65,1904 @@ static double nowMs(void) {
     return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e6;
 }
 
-static void *findImg(const char *dll) {
-    void *dom = gA.domain_get();
+static void *findImage(const char *dllName) {
+    void *dom = gApi.domain_get();
     if (!dom) return NULL;
     size_t cnt = 0;
-    void **asms = gA.get_assemblies(dom, &cnt);
+    void **asms = gApi.get_assemblies(dom, &cnt);
     for (size_t i = 0; i < cnt; i++) {
-        void *img = gA.asm_image(asms[i]);
-        const char *nm = img ? gA.img_name(img) : NULL;
-        if (nm && strcasecmp(nm, dll) == 0) return img;
+        void *img = gApi.asm_image(asms[i]);
+        if (!img) continue;
+        const char *nm = gApi.img_name(img);
+        if (nm && strcasecmp(nm, dllName) == 0) return img;
     }
     return NULL;
 }
 
-static BOOL initApi(void) {
-    if (gA.m_getEngine) return YES;
+static BOOL initIL2API(void) {
+    if (gApi.m_getEngine) return YES;
     void *h = dlsym(RTLD_DEFAULT, "il2cpp_domain_get") ? RTLD_DEFAULT : NULL;
     if (!h) {
-        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        uint32_t cnt = _dyld_image_count();
+        for (uint32_t i = 0; i < cnt; i++) {
             const char *nm = _dyld_get_image_name(i);
             if (nm && strstr(nm, "UnityFramework")) {
-                void *c = dlopen(nm, RTLD_LAZY | RTLD_NOLOAD);
-                if (c && dlsym(c, "il2cpp_domain_get")) { h = c; break; }
+                void *cand = dlopen(nm, RTLD_LAZY | RTLD_NOLOAD);
+                if (cand && dlsym(cand, "il2cpp_domain_get")) { h = cand; break; }
             }
         }
     }
     if (!h) return NO;
-    gA.domain_get       = dlsym(h, "il2cpp_domain_get");
-    gA.thread_attach    = dlsym(h, "il2cpp_thread_attach");
-    gA.get_assemblies   = dlsym(h, "il2cpp_domain_get_assemblies");
-    gA.asm_image        = dlsym(h, "il2cpp_assembly_get_image");
-    gA.img_name         = dlsym(h, "il2cpp_image_get_name");
-    gA.cls_from_name    = dlsym(h, "il2cpp_class_from_name");
-    gA.obj_get_class    = dlsym(h, "il2cpp_object_get_class");
-    gA.cls_get_name     = dlsym(h, "il2cpp_class_get_name");
-    gA.cls_get_type     = dlsym(h, "il2cpp_class_get_type");
-    gA.type_get_object  = dlsym(h, "il2cpp_type_get_object");
-    gA.cls_get_method   = dlsym(h, "il2cpp_class_get_method_from_name");
-    gA.cls_get_field    = dlsym(h, "il2cpp_class_get_field_from_name");
-    gA.field_get_value  = dlsym(h, "il2cpp_field_get_value");
-    gA.field_static_get = dlsym(h, "il2cpp_field_static_get_value");
-    gA.invoke           = dlsym(h, "il2cpp_runtime_invoke");
-    gA.unbox            = dlsym(h, "il2cpp_object_unbox");
-    gA.object_new       = dlsym(h, "il2cpp_object_new");
 
-    void *dom = gA.domain_get ? gA.domain_get() : NULL;
-    if (dom && gA.thread_attach) gA.thread_attach(dom);
+    gApi.domain_get     = dlsym(h, "il2cpp_domain_get");
+    gApi.thread_attach  = dlsym(h, "il2cpp_thread_attach");
+    gApi.get_assemblies = dlsym(h, "il2cpp_domain_get_assemblies");
+    gApi.asm_image      = dlsym(h, "il2cpp_assembly_get_image");
+    gApi.img_name       = dlsym(h, "il2cpp_image_get_name");
+    gApi.cls_from_name  = dlsym(h, "il2cpp_class_from_name");
+    gApi.obj_get_class  = dlsym(h, "il2cpp_object_get_class");
+    gApi.cls_get_name   = dlsym(h, "il2cpp_class_get_name");
+    gApi.cls_get_method = dlsym(h, "il2cpp_class_get_method_from_name");
+    gApi.cls_get_field  = dlsym(h, "il2cpp_class_get_field_from_name");
+    gApi.field_get_value= dlsym(h, "il2cpp_field_get_value");
+    gApi.invoke         = dlsym(h, "il2cpp_runtime_invoke");
+    gApi.unbox          = dlsym(h, "il2cpp_object_unbox");
+    gApi.object_new     = dlsym(h, "il2cpp_object_new");
 
-    void *core = findImg("Geewa.Playground.PoolTheFlag.FSM.CoreGame.dll");
-    void *phx  = findImg("Geewa.Physics.Client.dll");
-    void *ac   = findImg("Assembly-CSharp.dll");
-    void *uc   = findImg("UnityEngine.CoreModule.dll");
+    if (!gApi.domain_get || !gApi.get_assemblies || !gApi.asm_image ||
+        !gApi.cls_from_name || !gApi.obj_get_class || !gApi.cls_get_method ||
+        !gApi.invoke || !gApi.unbox || !gApi.object_new) return NO;
 
-    if (core) {
-        void *c = gA.cls_from_name(core, "Geewa.Playground.PoolTheFlag.FSM.CoreGame.Impl", "CoreImplementation");
-        if (c) gA.m_getEngine = gA.cls_get_method(c, "get_Engine", 0);
+    void *dom = gApi.domain_get();
+    if (dom && gApi.thread_attach) gApi.thread_attach(dom);
+
+    void *coreImg = findImage("Geewa.Playground.PoolTheFlag.FSM.CoreGame.dll");
+    void *phxImg  = findImage("Geewa.Physics.Client.dll");
+    void *asmImg  = findImage("Assembly-CSharp.dll");
+    void *uCore   = findImage("UnityEngine.CoreModule.dll");
+
+    if (coreImg) {
+        void *c = gApi.cls_from_name(coreImg, "Geewa.Playground.PoolTheFlag.FSM.CoreGame.Impl", "CoreImplementation");
+        if (c) gApi.m_getEngine = gApi.cls_get_method(c, "get_Engine", 0);
     }
-    if (phx) {
-        gA.c_shotStart = gA.cls_from_name(phx, "Geewa.Multiplayer.Rooms.Messages", "ShotStartDataBase");
-        if (gA.c_shotStart) gA.m_shotCtor = gA.cls_get_method(gA.c_shotStart, ".ctor", 3);
-        gA.c_vec2i = gA.cls_from_name(phx, "Geewa.Multiplayer.Maths", "Vector2iBase");
-        if (gA.c_vec2i) gA.m_vec2iCtor = gA.cls_get_method(gA.c_vec2i, ".ctor", 2);
+    if (phxImg) {
+        gApi.c_shotStartData = gApi.cls_from_name(phxImg, "Geewa.Multiplayer.Rooms.Messages", "ShotStartDataBase");
+        if (gApi.c_shotStartData) gApi.m_shotStartCtor = gApi.cls_get_method(gApi.c_shotStartData, ".ctor", 3);
+        gApi.c_vec2iBase = gApi.cls_from_name(phxImg, "Geewa.Multiplayer.Maths", "Vector2iBase");
+        if (gApi.c_vec2iBase) gApi.m_vec2iCtor = gApi.cls_get_method(gApi.c_vec2iBase, ".ctor", 2);
     }
-    if (ac) {
-        gA.c_mtv = gA.cls_from_name(ac, "Assets.Scripts.View.Match", "MatchTableView");
-        gA.c_rmc = gA.cls_from_name(ac, "", "rMatchControlls");
-        if (gA.c_mtv && gA.field_static_get) {
-            void *f = gA.cls_get_field(gA.c_mtv, "POWER_MULTIPLICATOR");
-            if (f) gA.field_static_get(f, &gA.pMultMtv);
+    if (asmImg) {
+        void *pv = gApi.cls_from_name(asmImg, "Assets.Scripts.View.Match", "PhysicsView");
+        if (pv) gApi.m_physToView = gApi.cls_get_method(pv, "PhysicsUnitsToViewUnits", 1);
+    }
+    if (uCore) {
+        void *camC = gApi.cls_from_name(uCore, "UnityEngine", "Camera");
+        if (camC) {
+            gApi.m_camGetMain       = gApi.cls_get_method(camC, "get_main", 0);
+            gApi.m_camGetAll        = gApi.cls_get_method(camC, "get_allCameras", 0);
+            gApi.m_camWorldToScreen = gApi.cls_get_method(camC, "WorldToScreenPoint", 1);
         }
-        if (gA.c_rmc && gA.field_static_get) {
-            void *f = gA.cls_get_field(gA.c_rmc, "POWER_MULTIPLICATOR");
-            if (f) gA.field_static_get(f, &gA.pMultRmc);
+        void *scrC = gApi.cls_from_name(uCore, "UnityEngine", "Screen");
+        if (scrC) {
+            gApi.m_scrW = gApi.cls_get_method(scrC, "get_width", 0);
+            gApi.m_scrH = gApi.cls_get_method(scrC, "get_height", 0);
         }
     }
-    if (uc) {
-        void *oc = gA.cls_from_name(uc, "UnityEngine", "Object");
-        if (oc) {
-            gA.m_findObjByType = gA.cls_get_method(oc, "FindFirstObjectByType", 1);
-            if (!gA.m_findObjByType) gA.m_findObjByType = gA.cls_get_method(oc, "FindObjectOfType", 1);
-        }
-    }
-    return gA.m_getEngine != NULL;
+    return gApi.m_getEngine != NULL;
 }
 
-static void *callM(void *obj, const char *name, int argc, void **args, const char **errCls) {
-    if (errCls) *errCls = NULL;
+static void *callM(void *obj, const char *name, int argc, void **args, BOOL *ok) {
+    if (ok) *ok = NO;
     if (!obj) return NULL;
-    void *c = gA.obj_get_class(obj);
-    void *m = c ? gA.cls_get_method(c, name, argc) : NULL;
-    if (!m) { if (errCls) *errCls = "NO_METHOD"; return NULL; }
+    void *cls = gApi.obj_get_class(obj);
+    if (!cls) return NULL;
+    void *m = gApi.cls_get_method(cls, name, argc);
+    if (!m) return NULL;
     void *exc = NULL;
-    void *r = gA.invoke(m, obj, args, &exc);
-    if (exc) {
-        if (errCls) *errCls = gA.cls_get_name(gA.obj_get_class(exc));
-        return NULL;
+    void *ret = gApi.invoke(m, obj, args, &exc);
+    if (exc) return NULL;
+    if (ok) *ok = YES;
+    return ret;
+}
+
+static void *callCached(void *m, void *obj, void **args, BOOL *ok) {
+    if (ok) *ok = NO;
+    if (!m) return NULL;
+    void *exc = NULL;
+    void *ret = gApi.invoke(m, obj, args, &exc);
+    if (exc) return NULL;
+    if (ok) *ok = YES;
+    return ret;
+}
+
+static int32_t callInt(void *obj, const char *name) {
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? *(int32_t *)gApi.unbox(r) : 0;
+}
+
+static int16_t callInt16(void *obj, const char *name) {
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? *(int16_t *)gApi.unbox(r) : 0;
+}
+
+static uint8_t callByte(void *obj, const char *name) {
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? *(uint8_t *)gApi.unbox(r) : 0;
+}
+
+static BOOL callBool(void *obj, const char *name) {
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? (*(uint8_t *)gApi.unbox(r) != 0) : NO;
+}
+
+static S4Vec2Int callVec2(void *obj, const char *name) {
+    S4Vec2Int z = {0, 0};
+    BOOL ok = NO;
+    void *r = callM(obj, name, 0, NULL, &ok);
+    return (ok && r) ? *(S4Vec2Int *)gApi.unbox(r) : z;
+}
+
+static void *readFieldPtr(void *obj, const char *fname) {
+    if (!obj || !gApi.cls_get_field || !gApi.field_get_value) return NULL;
+    void *cls = gApi.obj_get_class(obj);
+    void *f = cls ? gApi.cls_get_field(cls, fname) : NULL;
+    if (!f) return NULL;
+    void *val = NULL;
+    gApi.field_get_value(obj, f, &val);
+    return val;
+}
+
+static void il2StrToC(void *strObj, char *buf, size_t maxLen) {
+    buf[0] = '\0';
+    if (!strObj) return;
+    int32_t len = *(int32_t *)((uint8_t *)strObj + 0x10);
+    if (len <= 0) return;
+    if ((size_t)len >= maxLen) len = (int32_t)(maxLen - 1);
+    const uint16_t *chars = (const uint16_t *)((uint8_t *)strObj + 0x14);
+    for (int32_t i = 0; i < len; i++) {
+        uint16_t c = chars[i];
+        buf[i] = (c < 128) ? (char)c : '?';
     }
-    return r;
+    buf[len] = '\0';
 }
 
-static int32_t cInt(void *o, const char *n) { void *r = callM(o, n, 0, NULL, NULL); return r ? *(int32_t *)gA.unbox(r) : 0; }
-static int16_t cI16(void *o, const char *n) { void *r = callM(o, n, 0, NULL, NULL); return r ? *(int16_t *)gA.unbox(r) : 0; }
-static BOOL cBool(void *o, const char *n)   { void *r = callM(o, n, 0, NULL, NULL); return r ? (*(uint8_t *)gA.unbox(r) != 0) : NO; }
-static S4Vec2Int cV2(void *o, const char *n){ S4Vec2Int z={0,0}; void *r = callM(o, n, 0, NULL, NULL); return r ? *(S4Vec2Int *)gA.unbox(r) : z; }
-
-static void *fPtr(void *o, const char *n) {
-    if (!o) return NULL;
-    void *f = gA.cls_get_field(gA.obj_get_class(o), n);
-    void *v = NULL;
-    if (f) gA.field_get_value(o, f, &v);
-    return v;
+static BOOL keyHas(const char *key, const char *sub) {
+    if (!key || !sub) return NO;
+    return strcasestr(key, sub) != NULL;
 }
 
-static NSString *sNS(void *so) {
-    if (!so) return @"?";
-    int32_t l = *(int32_t *)((uint8_t *)so + 0x10);
-    if (l <= 0 || l > 96) return @"?";
-    return [NSString stringWithCharacters:(const unichar *)((uint8_t *)so + 0x14) length:(NSUInteger)l];
+// ================= МОДЕЛЬ БОЯ, 75+ ГЕРОЕВ И ВСЕ КАРТЫ =================
+#define MAX_UNITS 28
+#define MAX_TICKS 260
+#define MAX_PATH_PTS 96
+
+enum {
+    HFLAG_BARBARIAN   = 1 << 0,
+    HFLAG_GOBLIN      = 1 << 1,
+    HFLAG_WALL_BONUS  = 1 << 2,
+    HFLAG_BERSERKER   = 1 << 3,
+    HFLAG_ASSASSIN    = 1 << 4,
+    HFLAG_TREANT      = 1 << 5,
+    HFLAG_GIANT_AOE   = 1 << 6,
+    HFLAG_SPLASH      = 1 << 7,
+    HFLAG_ARCHER      = 1 << 8,
+    HFLAG_ALLY_BUFFER = 1 << 9,
+    HFLAG_ENEMY_ENCH  = 1 << 10,
+    HFLAG_GENIE       = 1 << 11,
+    HFLAG_ENCH_KILLER = 1 << 12,
+    HFLAG_VAMPIRE     = 1 << 13,
+    HFLAG_MULTI_RAMP  = 1 << 14,
+    HFLAG_KNIGHT_SHLD = 1 << 15,
+    HFLAG_JAGUAR      = 1 << 16,
+    HFLAG_REVIVER     = 1 << 17,
+    HFLAG_DEATH_BOMB  = 1 << 18,
+    HFLAG_GO_THROUGH  = 1 << 19
+};
+
+enum {
+    SHARED_NEUTRAL = 0,
+    SHARED_BUMPER  = 1,
+    SHARED_HAZARD  = 2,
+    SHARED_BUFF    = 3
+};
+
+static uint32_t classifyHeroKey(const char *k) {
+    uint32_t f = 0;
+    if (!k || !k[0]) return 0;
+    if (keyHas(k, "barbarian")) f |= HFLAG_BARBARIAN;
+    if (keyHas(k, "goblin") && !keyHas(k, "firegoblin")) f |= HFLAG_GOBLIN;
+    if (keyHas(k, "dragonkid") || keyHas(k, "guardian") || keyHas(k, "echo")) f |= HFLAG_WALL_BONUS;
+    if (keyHas(k, "berserker")) f |= HFLAG_BERSERKER;
+    if (keyHas(k, "assassin"))  f |= HFLAG_ASSASSIN;
+    if (keyHas(k, "treant"))    f |= HFLAG_TREANT;
+    if (keyHas(k, "giant") || keyHas(k, "golem") || keyHas(k, "druid") || keyHas(k, "klausy")) f |= HFLAG_GIANT_AOE;
+    if (keyHas(k, "orc") || keyHas(k, "wizard") || keyHas(k, "dragon") || keyHas(k, "rocketeer") ||
+        keyHas(k, "bomber") || keyHas(k, "firegoblin") || keyHas(k, "catfolk") || keyHas(k, "otter") ||
+        keyHas(k, "scarecrow") || keyHas(k, "farmer") || keyHas(k, "spike") || keyHas(k, "arsonist") ||
+        keyHas(k, "unchainedmage")) f |= HFLAG_SPLASH;
+    if (keyHas(k, "archer") || keyHas(k, "huntress") || keyHas(k, "sentinel") || keyHas(k, "laser")) f |= HFLAG_ARCHER;
+    if (keyHas(k, "priest") || keyHas(k, "paladin") || keyHas(k, "enchantress") || keyHas(k, "banshee") ||
+        keyHas(k, "warlord") || keyHas(k, "blacksmith") || keyHas(k, "frog") || keyHas(k, "archon") ||
+        keyHas(k, "kong") || keyHas(k, "avenger") || keyHas(k, "artisan")) f |= HFLAG_ALLY_BUFFER;
+    if (keyHas(k, "zombie") || keyHas(k, "sorceress") || keyHas(k, "shaman") || keyHas(k, "snowqueen") ||
+        keyHas(k, "mummy") || keyHas(k, "slime") || keyHas(k, "glacyo") || keyHas(k, "witch") ||
+        keyHas(k, "bloodmonk") || keyHas(k, "stalker") || keyHas(k, "anglerfish")) f |= HFLAG_ENEMY_ENCH;
+    if (keyHas(k, "genie")) f |= HFLAG_GENIE;
+    if (keyHas(k, "naga") || keyHas(k, "satyr") || keyHas(k, "frostfox") || keyHas(k, "striker")) f |= HFLAG_ENCH_KILLER;
+    if (keyHas(k, "vampire") || keyHas(k, "bloodbite") || keyHas(k, "pirate")) f |= HFLAG_VAMPIRE;
+    if (keyHas(k, "yeti") || keyHas(k, "micebandits") || keyHas(k, "thunderoni") || keyHas(k, "samurai") ||
+        keyHas(k, "viking") || keyHas(k, "monkeyking") || keyHas(k, "kage") || keyHas(k, "dionel") ||
+        keyHas(k, "werewolf") || keyHas(k, "gargoyle") || keyHas(k, "owl") || keyHas(k, "griffin") ||
+        keyHas(k, "cultist") || keyHas(k, "bamboosoldier") || keyHas(k, "dude")) f |= HFLAG_MULTI_RAMP;
+    if (keyHas(k, "knight")) f |= HFLAG_KNIGHT_SHLD;
+    if (keyHas(k, "jaguar")) f |= HFLAG_JAGUAR;
+    if (keyHas(k, "skeleton") || keyHas(k, "phoenix")) f |= HFLAG_REVIVER;
+    if (keyHas(k, "bomber") || keyHas(k, "dynamite") || keyHas(k, "bomb") || keyHas(k, "robot")) f |= HFLAG_DEATH_BOMB;
+    if (keyHas(k, "wraith")) f |= HFLAG_GO_THROUGH;
+    return f;
 }
 
-static const char *clsName(void *o) {
-    if (!o) return "NULL";
-    return gA.cls_get_name(gA.obj_get_class(o));
+static int classifySharedObject(const char *k, int32_t cb) {
+    if (k && k[0]) {
+        if (keyHas(k, "mushroom") || keyHas(k, "bumper") || keyHas(k, "spring") ||
+            keyHas(k, "bounce") || keyHas(k, "push") || keyHas(k, "pad") || keyHas(k, "disk")) {
+            return SHARED_BUMPER;
+        }
+        if (keyHas(k, "fire") || keyHas(k, "lava") || keyHas(k, "spike") || keyHas(k, "saw") ||
+            keyHas(k, "cannon") || keyHas(k, "bomb") || keyHas(k, "poison") || keyHas(k, "acid") ||
+            keyHas(k, "vent") || keyHas(k, "trap") || keyHas(k, "dragon") || keyHas(k, "steam") ||
+            keyHas(k, "forge") || keyHas(k, "pit") || keyHas(k, "geyser") || keyHas(k, "beam") ||
+            keyHas(k, "skull") || keyHas(k, "puddle") || keyHas(k, "mine")) {
+            return SHARED_HAZARD;
+        }
+        if (keyHas(k, "heal") || keyHas(k, "salve") || keyHas(k, "potion") || keyHas(k, "boost") || keyHas(k, "buff")) {
+            return SHARED_BUFF;
+        }
+        if (keyHas(k, "pillar") || keyHas(k, "wall") || keyHas(k, "cage") || keyHas(k, "statue")) {
+            return SHARED_BUMPER;
+        }
+    }
+    if ((cb & 18) == 0) return SHARED_HAZARD;
+    return SHARED_NEUTRAL;
 }
 
-@interface S4Pass : UIView
+typedef struct {
+    int16_t unitIndex;
+    int16_t playerIndex;
+    int32_t actorID;
+    uint8_t externalID;
+    int32_t collisionBehaviour;
+    int sharedKind;
+    char key[40];
+    uint32_t flags;
+    int32_t hp;
+    int32_t maxHp;
+    int32_t damage;
+    int32_t mass;
+    int32_t radius;
+    S4Vec2Int pos;
+    BOOL alive;
+    BOOL playable;
+    BOOL isShared;
+    BOOL isEnemy;
+    BOOL isAlly;
+    BOOL hasEnchant;
+    BOOL isNextEnemy;
+    void *rawUnit;
+} S4UnitInfo;
+
+typedef struct {
+    BOOL ok;
+    char status[160];
+    double bestAngle;
+    double bestScore;
+    int kills;
+    int totalDmg;
+    int enemyHits;
+    int allyComboHits;
+    int simCount;
+    int16_t ownerIdx;
+    int activeIdx;
+    int unitCount;
+    S4UnitInfo units[MAX_UNITS];
+    BOOL killedMask[MAX_UNITS];
+    BOOL hitMask[MAX_UNITS];
+    BOOL allyComboMask[MAX_UNITS];
+    int pathLen;
+    S4Vec2Int path[MAX_PATH_PTS];
+    int allyPathCount;
+    int allyPathLens[4];
+    S4Vec2Int allyPaths[4][48];
+    int enemyPathCount;
+    int enemyPathLens[4];
+    S4Vec2Int enemyPaths[4][48];
+} S4MoveResult;
+
+typedef struct {
+    void *cam;
+    float unitScale;
+    int scrW, scrH;
+    float winW, winH;
+    float flip;
+    BOOL useCamera;
+} S4Proj;
+
+static S4Proj buildProjection(int16_t ownerIdx, CGSize winSize) {
+    S4Proj p = {0};
+    p.winW = (float)winSize.width;
+    p.winH = (float)winSize.height;
+    p.flip = (ownerIdx == 1) ? -1.0f : 1.0f;
+    p.useCamera = NO;
+
+    if (!gApi.m_physToView || !gApi.m_camWorldToScreen || !gApi.m_scrW || !gApi.m_scrH) return p;
+
+    int32_t oneK = 1000;
+    void *a1[1] = { &oneK };
+    BOOL ok = NO;
+    void *rU = callCached(gApi.m_physToView, NULL, a1, &ok);
+    if (!ok || !rU) return p;
+    float viewPer1000 = *(float *)gApi.unbox(rU);
+    if (fabsf(viewPer1000) < 1e-6f) return p;
+    p.unitScale = viewPer1000 / 1000.0f;
+
+    void *rw = callCached(gApi.m_scrW, NULL, NULL, &ok);
+    int sw = (ok && rw) ? *(int32_t *)gApi.unbox(rw) : 0;
+    void *rh = callCached(gApi.m_scrH, NULL, NULL, &ok);
+    int sh = (ok && rh) ? *(int32_t *)gApi.unbox(rh) : 0;
+    if (sw <= 0 || sh <= 0) return p;
+    p.scrW = sw; p.scrH = sh;
+
+    void *cands[16];
+    int nCands = 0;
+    if (gApi.m_camGetAll) {
+        void *arr = callCached(gApi.m_camGetAll, NULL, NULL, &ok);
+        if (ok && arr) {
+            uint64_t len = *(uint64_t *)((uint8_t *)arr + 0x18);
+            if (len > 16) len = 16;
+            void **elems = (void **)((uint8_t *)arr + 0x20);
+            for (uint64_t i = 0; i < len; i++) if (elems[i]) cands[nCands++] = elems[i];
+        }
+    }
+    if (nCands == 0 && gApi.m_camGetMain) {
+        void *mc = callCached(gApi.m_camGetMain, NULL, NULL, &ok);
+        if (ok && mc) cands[nCands++] = mc;
+    }
+
+    for (int i = 0; i < nCands; i++) {
+        S4Vec3 v0 = {0, 0, 0};
+        S4Vec3 v1 = {viewPer1000, 0, 0};
+        void *p0[1] = { &v0 }; void *p1[1] = { &v1 };
+        void *s0 = callCached(gApi.m_camWorldToScreen, cands[i], p0, &ok);
+        if (!ok || !s0) continue;
+        S4Vec3 sp0 = *(S4Vec3 *)gApi.unbox(s0);
+        void *s1 = callCached(gApi.m_camWorldToScreen, cands[i], p1, &ok);
+        if (!ok || !s1) continue;
+        S4Vec3 sp1 = *(S4Vec3 *)gApi.unbox(s1);
+        float dx = fabsf(sp1.x - sp0.x) / (float)sw;
+        if (dx > 0.10f && dx < 0.55f && sp0.x > sw * 0.25f && sp0.x < sw * 0.75f && sp0.y > sh * 0.20f && sp0.y < sh * 0.80f) {
+            p.cam = cands[i];
+            p.useCamera = YES;
+            break;
+        }
+    }
+    return p;
+}
+
+static CGPoint physToScreen(S4Proj p, S4Vec2Int pos) {
+    if (p.useCamera && p.cam) {
+        S4Vec3 wv = { (float)pos.x * p.unitScale * p.flip, (float)pos.y * p.unitScale * p.flip, 0.0f };
+        void *args[1] = { &wv };
+        BOOL ok = NO;
+        void *sr = callCached(gApi.m_camWorldToScreen, p.cam, args, &ok);
+        if (ok && sr) {
+            S4Vec3 sp = *(S4Vec3 *)gApi.unbox(sr);
+            return CGPointMake((CGFloat)(sp.x / (float)p.scrW) * p.winW,
+                               (CGFloat)(1.0f - sp.y / (float)p.scrH) * p.winH);
+        }
+    }
+    double nx = 0.5 + ((double)pos.x * p.flip) / 3850.0;
+    double ny = 0.50 - ((double)pos.y * p.flip) / 9600.0;
+    return CGPointMake((CGFloat)(nx * p.winW), (CGFloat)(ny * p.winH));
+}
+
+// ================= НАТИВНЫЙ СИМУЛЯТОР + ПРЯМОЙ РАЗБОР simData =================
+typedef struct {
+    void *engine;
+    void *world;
+    void *origScene;
+    void *reusableClone;
+    int32_t reusableCloneID;
+    BOOL canReuseClone;
+    BOOL fastListVerified;
+    BOOL useFastList;
+
+    void *activeRawUnit;
+    int activeIdx;
+    int activeActorID;
+    int unitCount;
+    int totalAliveEnemies;
+    S4UnitInfo units[MAX_UNITS];
+
+    double arenaHalfW;
+    double arenaHalfH;
+
+    void *m_transformForce;
+    void *m_worldSceneAdd;
+    void *m_worldSceneRemove;
+    void *m_worldRunSim;
+    void *m_sceneClone;
+    void *m_sceneUpdateClone;
+    void *m_sceneDestroy;
+    void *m_sceneGetActor;
+    void *m_sceneClearEvents;
+    void *m_ballGetPos;
+
+    void *shotData;
+    void *shotDir;
+    void *shotSpin;
+
+    int32_t *posX;
+    int32_t *posY;
+} S4SimCtx;
+
+static inline int findUnitByActorID(const S4SimCtx *ctx, int32_t aid) {
+    for (int i = 0; i < ctx->unitCount; i++) {
+        if (ctx->units[i].actorID == aid) return i;
+    }
+    return -1;
+}
+
+static BOOL initReusableShotData(S4SimCtx *ctx) {
+    if (!gApi.object_new || !gApi.c_shotStartData || !gApi.c_vec2iBase) return NO;
+    ctx->shotDir  = gApi.object_new(gApi.c_vec2iBase);
+    ctx->shotSpin = gApi.object_new(gApi.c_vec2iBase);
+    ctx->shotData = gApi.object_new(gApi.c_shotStartData);
+    if (!ctx->shotDir || !ctx->shotSpin || !ctx->shotData) return NO;
+
+    int32_t z = 0;
+    void *vArgs[2] = { &z, &z };
+    if (gApi.m_vec2iCtor) {
+        callCached(gApi.m_vec2iCtor, ctx->shotDir, vArgs, NULL);
+        callCached(gApi.m_vec2iCtor, ctx->shotSpin, vArgs, NULL);
+    }
+    if (gApi.m_shotStartCtor) {
+        int32_t aid = ctx->activeActorID;
+        void *sArgs[3] = { ctx->shotDir, ctx->shotSpin, &aid };
+        callCached(gApi.m_shotStartCtor, ctx->shotData, sArgs, NULL);
+    } else {
+        *(void **)((uint8_t *)ctx->shotData + 0x10) = ctx->shotSpin;
+        *(void **)((uint8_t *)ctx->shotData + 0x18) = ctx->shotDir;
+        *(int32_t *)((uint8_t *)ctx->shotData + 0x20) = ctx->activeActorID;
+    }
+    return YES;
+}
+
+static int readIntList(S4SimCtx *ctx, void *listObj, int32_t *dst, int maxN) {
+    if (!listObj) return 0;
+    if (ctx->fastListVerified && ctx->useFastList) {
+        int32_t sz = *(int32_t *)((uint8_t *)listObj + 0x18);
+        void *arr  = *(void **)((uint8_t *)listObj + 0x10);
+        if (arr && sz > 0) {
+            uint64_t cap = *(uint64_t *)((uint8_t *)arr + 0x18);
+            if ((uint64_t)sz <= cap) {
+                int n = (sz < maxN) ? sz : maxN;
+                memcpy(dst, (uint8_t *)arr + 0x20, (size_t)n * sizeof(int32_t));
+                return n;
+            }
+        }
+        return 0;
+    }
+    void *cls = gApi.obj_get_class(listObj);
+    void *mCnt = cls ? gApi.cls_get_method(cls, "get_Count", 0) : NULL;
+    void *mItm = cls ? gApi.cls_get_method(cls, "get_Item", 1) : NULL;
+    if (!mCnt || !mItm) return 0;
+    BOOL ok = NO;
+    void *rc = callCached(mCnt, listObj, NULL, &ok);
+    int32_t sz = (ok && rc) ? *(int32_t *)gApi.unbox(rc) : 0;
+    if (sz <= 0) return 0;
+    int n = (sz < maxN) ? sz : maxN;
+    for (int i = 0; i < n; i++) {
+        int32_t idx = i; void *a[1] = { &idx };
+        void *r = callCached(mItm, listObj, a, &ok);
+        dst[i] = (ok && r) ? *(int32_t *)gApi.unbox(r) : 0;
+    }
+    if (!ctx->fastListVerified) {
+        ctx->fastListVerified = YES;
+        int32_t rawSz = *(int32_t *)((uint8_t *)listObj + 0x18);
+        void *arr     = *(void **)((uint8_t *)listObj + 0x10);
+        if (arr && rawSz == sz && *(uint64_t *)((uint8_t *)arr + 0x18) >= (uint64_t)sz) {
+            int32_t *rawElems = (int32_t *)((uint8_t *)arr + 0x20);
+            if (rawElems[0] == dst[0] && rawElems[n - 1] == dst[n - 1]) {
+                ctx->useFastList = YES;
+            }
+        }
+    }
+    return n;
+}
+
+static inline double sweptMinDistSq(double ax0, double ay0, double ax1, double ay1,
+                                    double bx0, double by0, double bx1, double by1) {
+    double px = ax0 - bx0;
+    double py = ay0 - by0;
+    double vx = (ax1 - ax0) - (bx1 - bx0);
+    double vy = (ay1 - ay0) - (by1 - by0);
+    double vv = vx * vx + vy * vy;
+    double s = 0.0;
+    if (vv > 1e-6) {
+        s = -(px * vx + py * vy) / vv;
+        if (s < 0.0) s = 0.0;
+        else if (s > 1.0) s = 1.0;
+    }
+    double dx = px + s * vx;
+    double dy = py + s * vy;
+    return dx * dx + dy * dy;
+}
+
+typedef struct {
+    double score;
+    int kills;
+    int totalDmg;
+    int enemyHits;
+    int allyComboHits;
+    int wallBounces;
+    BOOL killedMask[MAX_UNITS];
+    BOOL hitMask[MAX_UNITS];
+    BOOL allyComboMask[MAX_UNITS];
+} S4EvalOut;
+
+static void hardenBumpersInClone(const S4SimCtx *ctx, void *cloned) {
+    if (!cloned || !ctx->m_sceneGetActor) return;
+    for (int i = 0; i < ctx->unitCount; i++) {
+        if (ctx->units[i].isShared && ctx->units[i].sharedKind == SHARED_BUMPER &&
+            ctx->units[i].actorID >= 0 && (ctx->units[i].collisionBehaviour & 18) == 0) {
+            int32_t aid = ctx->units[i].actorID;
+            void *a[1] = { &aid };
+            BOOL ok = NO;
+            void *act = callCached(ctx->m_sceneGetActor, cloned, a, &ok);
+            if (ok && act) {
+                *(int32_t *)((uint8_t *)act + 0x24) = 17; // Static | SuperSolid
+            }
+        }
+    }
+}
+
+static S4EvalOut evaluateAngle(S4SimCtx *ctx, double angle, S4MoveResult *recordOut) {
+    S4EvalOut eo = {0};
+    eo.score = -1e9;
+
+    S4Vec2Int rawF = {
+        (int32_t)llround(cos(angle) * 10000.0),
+        (int32_t)llround(sin(angle) * 10000.0)
+    };
+    S4Vec2Int tf = rawF;
+    if (ctx->m_transformForce && ctx->activeRawUnit) {
+        void *tfArgs[2] = { &rawF, ctx->activeRawUnit };
+        BOOL tfOk = NO;
+        void *r = callCached(ctx->m_transformForce, ctx->engine, tfArgs, &tfOk);
+        if (tfOk && r) tf = *(S4Vec2Int *)gApi.unbox(r);
+    }
+
+    BOOL ok = NO;
+    void *cloned = NULL;
+    int32_t cloneID = -1;
+    BOOL ownsClone = NO;
+
+    if (ctx->canReuseClone && ctx->reusableClone && ctx->reusableCloneID >= 0) {
+        void *uArg[1] = { ctx->origScene };
+        callCached(ctx->m_sceneUpdateClone, ctx->reusableClone, uArg, &ok);
+        if (ctx->m_sceneClearEvents) callCached(ctx->m_sceneClearEvents, ctx->reusableClone, NULL, NULL);
+        cloned = ctx->reusableClone;
+        cloneID = ctx->reusableCloneID;
+    } else {
+        cloned = callCached(ctx->m_sceneClone, ctx->origScene, NULL, &ok);
+        if (!ok || !cloned) return eo;
+        if (!*(void **)((uint8_t *)cloned + 0x70)) {
+            *(void **)((uint8_t *)cloned + 0x70) = *(void **)((uint8_t *)ctx->origScene + 0x70);
+        }
+        void *addArg[1] = { cloned };
+        void *rID = callCached(ctx->m_worldSceneAdd, ctx->world, addArg, &ok);
+        if (!ok || !rID) {
+            if (ctx->m_sceneDestroy) callCached(ctx->m_sceneDestroy, cloned, NULL, NULL);
+            return eo;
+        }
+        cloneID = *(int32_t *)gApi.unbox(rID);
+        ownsClone = YES;
+    }
+
+    hardenBumpersInClone(ctx, cloned);
+
+    *(int32_t *)((uint8_t *)ctx->shotDir  + 0x10) = tf.x;
+    *(int32_t *)((uint8_t *)ctx->shotDir  + 0x14) = tf.y;
+    *(int32_t *)((uint8_t *)ctx->shotSpin + 0x10) = 0;
+    *(int32_t *)((uint8_t *)ctx->shotSpin + 0x14) = 0;
+    *(int32_t *)((uint8_t *)ctx->shotData + 0x20) = ctx->activeActorID;
+
+    int32_t fps = 60;
+    void *runArgs[6] = { &cloneID, &fps, ctx->shotData, NULL, NULL, NULL };
+    void *sd = callCached(ctx->m_worldRunSim, ctx->world, runArgs, &ok);
+    if (!ok || !sd) {
+        if (ownsClone) {
+            void *remArg[1] = { &cloneID };
+            callCached(ctx->m_worldSceneRemove, ctx->world, remArg, NULL);
+            if (ctx->m_sceneDestroy) callCached(ctx->m_sceneDestroy, cloned, NULL, NULL);
+        }
+        return eo;
+    }
+
+    // === ЧИТАЕМ ВСЕ КАДРЫ ДВИЖУЩИХСЯ ШАРОВ ИЗ ShotSimulationDataBase.simData ===
+    void *simDataObj = *(void **)((uint8_t *)sd + 0x10);
+    void *fCntObj    = *(void **)((uint8_t *)sd + 0x20);
+    void *sActObj    = *(void **)((uint8_t *)sd + 0x28);
+
+    int32_t simActorIDs[MAX_UNITS];
+    int32_t frameCounts[MAX_UNITS];
+    int nSimActors = readIntList(ctx, sActObj, simActorIDs, MAX_UNITS);
+    int nFrameCnts = readIntList(ctx, fCntObj, frameCounts, MAX_UNITS);
+    if (nFrameCnts < nSimActors) nSimActors = nFrameCnts;
+
+    BOOL moved[MAX_UNITS] = {0};
+    int32_t firstRecTick[MAX_UNITS];
+    int32_t lastRecTick[MAX_UNITS];
+    int maxTick = 0;
+
+    for (int u = 0; u < ctx->unitCount; u++) {
+        firstRecTick[u] = MAX_TICKS;
+        lastRecTick[u]  = -1;
+        ctx->posX[u * MAX_TICKS] = ctx->units[u].pos.x;
+        ctx->posY[u * MAX_TICKS] = ctx->units[u].pos.y;
+    }
+
+    if (simDataObj && nSimActors > 0) {
+        void **rawSimElems = NULL;
+        int32_t totalSimN = 0;
+        void *mSimItem = NULL;
+
+        if (ctx->useFastList) {
+            totalSimN = *(int32_t *)((uint8_t *)simDataObj + 0x18);
+            void *arr = *(void **)((uint8_t *)simDataObj + 0x10);
+            if (arr && totalSimN > 0 && *(uint64_t *)((uint8_t *)arr + 0x18) >= (uint64_t)totalSimN) {
+                rawSimElems = (void **)((uint8_t *)arr + 0x20);
+            }
+        }
+        if (!rawSimElems) {
+            void *sc = gApi.obj_get_class(simDataObj);
+            void *mC = sc ? gApi.cls_get_method(sc, "get_Count", 0) : NULL;
+            mSimItem = sc ? gApi.cls_get_method(sc, "get_Item", 1) : NULL;
+            void *rc = mC ? callCached(mC, simDataObj, NULL, &ok) : NULL;
+            totalSimN = (ok && rc) ? *(int32_t *)gApi.unbox(rc) : 0;
+        }
+
+        int32_t tickDiv = 1;
+        if (totalSimN >= 3) {
+            void *e0 = rawSimElems ? rawSimElems[0] : NULL;
+            void *e1 = rawSimElems ? rawSimElems[1] : NULL;
+            if (!rawSimElems && mSimItem) {
+                int32_t i0 = 0, i1 = 1; void *a0[1] = { &i0 }; void *a1[1] = { &i1 };
+                e0 = callCached(mSimItem, simDataObj, a0, NULL);
+                e1 = callCached(mSimItem, simDataObj, a1, NULL);
+            }
+            if (e0 && e1) {
+                int32_t dt = *(int32_t *)((uint8_t *)e1 + 0x10) - *(int32_t *)((uint8_t *)e0 + 0x10);
+                if (dt >= 8 && dt <= 50) tickDiv = dt;
+            }
+        }
+
+        int32_t offset = 0;
+        for (int a = 0; a < nSimActors; a++) {
+            int32_t fc = frameCounts[a];
+            if (fc <= 0) continue;
+            if (offset + fc > totalSimN) fc = totalSimN - offset;
+            if (fc <= 0) break;
+
+            int u = findUnitByActorID(ctx, simActorIDs[a]);
+            if (u >= 0 && u < ctx->unitCount) {
+                moved[u] = YES;
+                int32_t *px = ctx->posX + u * MAX_TICKS;
+                int32_t *py = ctx->posY + u * MAX_TICKS;
+
+                int32_t prevT = -1;
+                for (int32_t j = 0; j < fc; j++) {
+                    int32_t idx = offset + j;
+                    void *item = rawSimElems ? rawSimElems[idx] : NULL;
+                    if (!rawSimElems && mSimItem) {
+                        void *iArg[1] = { &idx };
+                        item = callCached(mSimItem, simDataObj, iArg, NULL);
+                    }
+                    if (!item) continue;
+                    void *tr = *(void **)((uint8_t *)item + 0x18);
+                    if (!tr) continue;
+                    void *vp = *(void **)((uint8_t *)tr + 0x10);
+                    if (!vp) continue;
+
+                    int32_t rawT = *(int32_t *)((uint8_t *)item + 0x10);
+                    int32_t t = (tickDiv > 1) ? ((rawT + tickDiv / 2) / tickDiv) : rawT;
+                    if (j > 0 && t <= prevT) t = prevT + 1;
+                    if (t < 0) t = 0;
+                    if (t >= MAX_TICKS) break;
+
+                    int32_t vx = *(int32_t *)((uint8_t *)vp + 0x10);
+                    int32_t vy = *(int32_t *)((uint8_t *)vp + 0x14);
+
+                    if (prevT >= 0 && t > prevT + 1) {
+                        int32_t x0 = px[prevT], y0 = py[prevT];
+                        int32_t span = t - prevT;
+                        for (int32_t k = 1; k < span; k++) {
+                            px[prevT + k] = x0 + (vx - x0) * k / span;
+                            py[prevT + k] = y0 + (vy - y0) * k / span;
+                        }
+                    } else if (prevT < 0 && t > 0) {
+                        int32_t sx = ctx->units[u].pos.x, sy = ctx->units[u].pos.y;
+                        for (int32_t k = 0; k < t; k++) { px[k] = sx; py[k] = sy; }
+                    }
+
+                    px[t] = vx;
+                    py[t] = vy;
+                    if (t < firstRecTick[u]) firstRecTick[u] = t;
+                    if (t > lastRecTick[u])  lastRecTick[u]  = t;
+                    if (t > maxTick) maxTick = t;
+                    prevT = t;
+                }
+            }
+            offset += frameCounts[a];
+        }
+    }
+
+    if (maxTick >= MAX_TICKS) maxTick = MAX_TICKS - 1;
+    for (int u = 0; u < ctx->unitCount; u++) {
+        int32_t *px = ctx->posX + u * MAX_TICKS;
+        int32_t *py = ctx->posY + u * MAX_TICKS;
+        if (!moved[u] || lastRecTick[u] < 0) {
+            int32_t sx = ctx->units[u].pos.x, sy = ctx->units[u].pos.y;
+            for (int t = 0; t <= maxTick; t++) { px[t] = sx; py[t] = sy; }
+        } else {
+            int32_t ex = px[lastRecTick[u]], ey = py[lastRecTick[u]];
+            for (int t = lastRecTick[u] + 1; t <= maxTick; t++) { px[t] = ex; py[t] = ey; }
+        }
+    }
+
+    if (ownsClone) {
+        void *remArg[1] = { &cloneID };
+        callCached(ctx->m_worldSceneRemove, ctx->world, remArg, NULL);
+        if (ctx->m_sceneDestroy) callCached(ctx->m_sceneDestroy, cloned, NULL, NULL);
+    }
+
+    if (maxTick < 2) return eo;
+
+    // === НЕПРЕРЫВНЫЙ РАЗБОР ВСЕХ СТОЛКНОВЕНИЙ, СПОСОБНОСТЕЙ И ОБЪЕКТОВ АРЕНЫ ===
+    double simHp[MAX_UNITS];
+    int hitsTaken[MAX_UNITS] = {0};
+    int hitsDealt[MAX_UNITS] = {0};
+    int lastPairHit[MAX_UNITS][MAX_UNITS];
+    BOOL activeBallHitThisTick[MAX_TICKS] = {0};
+    for (int i = 0; i < ctx->unitCount; i++) {
+        simHp[i] = (double)ctx->units[i].hp;
+        for (int j = 0; j < ctx->unitCount; j++) lastPairHit[i][j] = -100;
+    }
+
+    const S4UnitInfo *actU = &ctx->units[ctx->activeIdx];
+    int wallBounces = 0;
+    BOOL treantBuffed = NO;
+    double bonusScore = 0.0;
+
+    for (int t = 1; t <= maxTick; t++) {
+        double ax0 = (double)ctx->posX[ctx->activeIdx * MAX_TICKS + (t - 1)];
+        double ay0 = (double)ctx->posY[ctx->activeIdx * MAX_TICKS + (t - 1)];
+        double ax1 = (double)ctx->posX[ctx->activeIdx * MAX_TICKS + t];
+        double ay1 = (double)ctx->posY[ctx->activeIdx * MAX_TICKS + t];
+        for (int u = 0; u < ctx->unitCount; u++) {
+            if (u == ctx->activeIdx || (!ctx->units[u].alive && !ctx->units[u].isShared)) continue;
+            double bx0 = (double)ctx->posX[u * MAX_TICKS + (t - 1)];
+            double by0 = (double)ctx->posY[u * MAX_TICKS + (t - 1)];
+            double bx1 = (double)ctx->posX[u * MAX_TICKS + t];
+            double by1 = (double)ctx->posY[u * MAX_TICKS + t];
+            double sr = (double)(ctx->units[ctx->activeIdx].radius + ctx->units[u].radius) + 18.0;
+            if (sweptMinDistSq(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1) <= sr * sr) {
+                activeBallHitThisTick[t] = YES;
+                break;
+            }
+        }
+    }
+
+    for (int t = 1; t <= maxTick; t++) {
+        if (t < maxTick && !activeBallHitThisTick[t] && !activeBallHitThisTick[t - 1] && !activeBallHitThisTick[t + 1]) {
+            double vx0 = (double)(ctx->posX[ctx->activeIdx * MAX_TICKS + t] - ctx->posX[ctx->activeIdx * MAX_TICKS + (t - 1)]);
+            double vy0 = (double)(ctx->posY[ctx->activeIdx * MAX_TICKS + t] - ctx->posY[ctx->activeIdx * MAX_TICKS + (t - 1)]);
+            double vx1 = (double)(ctx->posX[ctx->activeIdx * MAX_TICKS + (t + 1)] - ctx->posX[ctx->activeIdx * MAX_TICKS + t]);
+            double vy1 = (double)(ctx->posY[ctx->activeIdx * MAX_TICKS + (t + 1)] - ctx->posY[ctx->activeIdx * MAX_TICKS + t]);
+            double l0 = hypot(vx0, vy0), l1 = hypot(vx1, vy1);
+            if (l0 > 12.0 && l1 > 12.0) {
+                double cosA = (vx0 * vx1 + vy0 * vy1) / (l0 * l1);
+                if (cosA < 0.90) wallBounces++;
+            }
+        }
+
+        for (int i = 0; i < ctx->unitCount; i++) {
+            if (!ctx->units[i].alive && !ctx->units[i].isShared) continue;
+            double ax0 = (double)ctx->posX[i * MAX_TICKS + (t - 1)];
+            double ay0 = (double)ctx->posY[i * MAX_TICKS + (t - 1)];
+            double ax1 = (double)ctx->posX[i * MAX_TICKS + t];
+            double ay1 = (double)ctx->posY[i * MAX_TICKS + t];
+
+            for (int j = i + 1; j < ctx->unitCount; j++) {
+                if (!moved[i] && !moved[j]) continue;
+                if (!ctx->units[j].alive && !ctx->units[j].isShared) continue;
+                if (t - lastPairHit[i][j] < 5) continue;
+
+                double bx0 = (double)ctx->posX[j * MAX_TICKS + (t - 1)];
+                double by0 = (double)ctx->posY[j * MAX_TICKS + (t - 1)];
+                double bx1 = (double)ctx->posX[j * MAX_TICKS + t];
+                double by1 = (double)ctx->posY[j * MAX_TICKS + t];
+
+                double sumR = (double)(ctx->units[i].radius + ctx->units[j].radius) + 16.0;
+                double dSq = sweptMinDistSq(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1);
+                if (dSq > sumR * sumR) continue;
+
+                lastPairHit[i][j] = t;
+
+                const S4UnitInfo *A = &ctx->units[i];
+                const S4UnitInfo *B = &ctx->units[j];
+
+                // A. Объекты карты (гриб / бампер / шипы / огонь / лава / пушка / баф)
+                if (A->isShared || B->isShared) {
+                    int sIdx = A->isShared ? i : j;
+                    int oIdx = A->isShared ? j : i;
+                    const S4UnitInfo *S = &ctx->units[sIdx];
+                    const S4UnitInfo *O = &ctx->units[oIdx];
+                    if (O->isShared) continue;
+
+                    if (S->sharedKind == SHARED_HAZARD) {
+                        if (O->isEnemy && simHp[oIdx] > 0.0) {
+                            double hDmg = fmax((double)O->maxHp * 0.22, (double)actU->damage * 0.85);
+                            simHp[oIdx] -= hDmg;
+                            hitsTaken[oIdx]++;
+                            eo.hitMask[oIdx] = YES;
+                            bonusScore += 65.0;
+                        } else if (O->isAlly) {
+                            bonusScore -= 55.0;
+                        }
+                    } else if (S->sharedKind == SHARED_BUFF) {
+                        if (O->isAlly) bonusScore += 35.0;
+                        else if (O->isEnemy) bonusScore -= 25.0;
+                    } else if (S->sharedKind == SHARED_BUMPER) {
+                        if (oIdx == ctx->activeIdx) wallBounces++;
+                    }
+                    continue;
+                }
+
+                // B. НАШ ГЕРОЙ (активный ИЛИ союзник!) столкнулся с ВРАГОМ
+                if ((A->isAlly && B->isEnemy) || (B->isAlly && A->isEnemy)) {
+                    int attIdx = A->isAlly ? i : j;
+                    int defIdx = A->isAlly ? j : i;
+                    if (simHp[defIdx] <= 0.0) continue;
+
+                    const S4UnitInfo *att = &ctx->units[attIdx];
+                    const S4UnitInfo *def = &ctx->units[defIdx];
+                    BOOL isActiveAtt = (attIdx == ctx->activeIdx);
+
+                    double dmg = (double)att->damage;
+                    hitsDealt[attIdx]++;
+                    int hNum = hitsDealt[attIdx];
+
+                    if (att->flags & HFLAG_BARBARIAN) dmg *= (1.0 + 0.42 * (double)(hNum - 1));
+                    if (isActiveAtt && (att->flags & HFLAG_GOBLIN) && wallBounces > 0) dmg *= (1.0 + 0.58 * (double)wallBounces);
+                    if (isActiveAtt && (att->flags & HFLAG_WALL_BONUS) && wallBounces > 0) dmg *= (1.0 + 0.35 * (double)wallBounces);
+                    if (!isActiveAtt && (att->flags & HFLAG_ASSASSIN)) {
+                        dmg *= 2.15;
+                        bonusScore += 45.0;
+                    }
+                    if (att->flags & HFLAG_GENIE) dmg = (double)def->maxHp * 0.20 + dmg * 0.25;
+                    if ((att->flags & HFLAG_ENCH_KILLER) && def->hasEnchant) dmg *= 1.65;
+                    if (isActiveAtt && (att->flags & HFLAG_JAGUAR) && def->isNextEnemy) dmg *= 1.55;
+                    if (isActiveAtt && (att->flags & HFLAG_MULTI_RAMP) && hNum >= 2) dmg *= 1.32;
+                    if (isActiveAtt && treantBuffed) dmg *= 1.65;
+
+                    if ((def->flags & HFLAG_KNIGHT_SHLD) && hitsTaken[defIdx] == 0) dmg *= 0.50;
+
+                    simHp[defIdx] -= dmg;
+                    hitsTaken[defIdx]++;
+                    eo.hitMask[defIdx] = YES;
+
+                    if (!isActiveAtt) {
+                        eo.allyComboHits++;
+                        eo.allyComboMask[attIdx] = YES;
+                        bonusScore += 22.0;
+                    }
+
+                    // Сплеш / стрелы в реальной точке удара
+                    if (isActiveAtt && ((att->flags & HFLAG_SPLASH) || ((att->flags & HFLAG_ARCHER) && hNum == 1))) {
+                        double sRad = (att->flags & HFLAG_ARCHER) ? 1050.0 : 850.0;
+                        double ex = (double)ctx->posX[defIdx * MAX_TICKS + t];
+                        double ey = (double)ctx->posY[defIdx * MAX_TICKS + t];
+                        for (int k = 0; k < ctx->unitCount; k++) {
+                            if (k == defIdx || !ctx->units[k].isEnemy || !ctx->units[k].alive || simHp[k] <= 0.0) continue;
+                            double kx = (double)ctx->posX[k * MAX_TICKS + t];
+                            double ky = (double)ctx->posY[k * MAX_TICKS + t];
+                            if (hypot(kx - ex, ky - ey) < sRad) {
+                                double sdmg = dmg * ((att->flags & HFLAG_ARCHER) ? 0.50 : 0.62);
+                                simHp[k] -= sdmg;
+                                hitsTaken[k]++;
+                                eo.hitMask[k] = YES;
+                                bonusScore += 28.0;
+                            }
+                        }
+                    }
+
+                    if ((att->flags & HFLAG_ENEMY_ENCH) && !def->hasEnchant) bonusScore += 30.0;
+                    if ((att->flags & HFLAG_VAMPIRE) && att->hp < att->maxHp) bonusScore += 18.0;
+                    continue;
+                }
+
+                // C. Касание между нашими (Трент / Баферы / Хилеры / Ракетчик)
+                if (A->isAlly && B->isAlly) {
+                    int otherAlly = (i == ctx->activeIdx) ? j : ((j == ctx->activeIdx) ? i : -1);
+                    if (otherAlly >= 0) {
+                        const S4UnitInfo *ally = &ctx->units[otherAlly];
+                        if (ally->flags & HFLAG_TREANT) { treantBuffed = YES; bonusScore += 26.0; }
+                        if (keyHas(ally->key, "rocketeer")) bonusScore += 25.0;
+                        if (actU->flags & HFLAG_ALLY_BUFFER) {
+                            bonusScore += (ally->hp < ally->maxHp || !ally->hasEnchant) ? 38.0 : 12.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Эффекты конца хода (Гигант / Голем / Друид AoE)
+    if (actU->flags & HFLAG_GIANT_AOE) {
+        double mx = (double)ctx->posX[ctx->activeIdx * MAX_TICKS + maxTick];
+        double my = (double)ctx->posY[ctx->activeIdx * MAX_TICKS + maxTick];
+        for (int i = 0; i < ctx->unitCount; i++) {
+            if (ctx->units[i].isEnemy && ctx->units[i].alive && simHp[i] > 0.0) {
+                double ex = (double)ctx->posX[i * MAX_TICKS + maxTick];
+                double ey = (double)ctx->posY[i * MAX_TICKS + maxTick];
+                if (hypot(ex - mx, ey - my) < 980.0) {
+                    simHp[i] -= (double)actU->damage * 0.72;
+                    hitsTaken[i]++;
+                    eo.hitMask[i] = YES;
+                    bonusScore += 38.0;
+                }
+            }
+        }
+    }
+
+    // === ГРОССМЕЙСТЕРСКАЯ ОЦЕНКА ХОДА ===
+    int kills = 0, totalDmg = 0, totalEnemyHits = 0;
+    double score = bonusScore;
+
+    for (int i = 0; i < ctx->unitCount; i++) {
+        if (!ctx->units[i].isEnemy || !ctx->units[i].alive) continue;
+        double remHp = (simHp[i] > 0.0) ? simHp[i] : 0.0;
+        double dealt = (double)ctx->units[i].hp - remHp;
+        if (dealt > 0.0) {
+            totalDmg += (int)llround(dealt);
+            totalEnemyHits += hitsTaken[i];
+            double maxH = (double)(ctx->units[i].maxHp > 0 ? ctx->units[i].maxHp : 1);
+            double threat = 1.0 + (double)ctx->units[i].damage / 30.0 + (ctx->units[i].isNextEnemy ? 0.55 : 0.0);
+
+            score += (dealt / maxH * 175.0 + dealt * 1.85) * threat;
+
+            if (simHp[i] <= 0.0) {
+                kills++;
+                eo.killedMask[i] = YES;
+                double killVal = (340.0 + (double)ctx->units[i].damage * 3.5) * (ctx->units[i].isNextEnemy ? 1.55 : 1.0);
+                if (ctx->units[i].flags & HFLAG_REVIVER) killVal *= 0.85;
+                score += killVal;
+
+                double overkill = -simHp[i];
+                score -= fmin(overkill * 0.25, 45.0);
+
+                if (ctx->units[i].flags & HFLAG_DEATH_BOMB) {
+                    double ex = (double)ctx->posX[i * MAX_TICKS + maxTick];
+                    double ey = (double)ctx->posY[i * MAX_TICKS + maxTick];
+                    for (int a = 0; a < ctx->unitCount; a++) {
+                        if (ctx->units[a].isAlly && ctx->units[a].alive) {
+                            double ax = (double)ctx->posX[a * MAX_TICKS + maxTick];
+                            double ay = (double)ctx->posY[a * MAX_TICKS + maxTick];
+                            if (hypot(ax - ex, ay - ey) < 860.0) score -= 65.0;
+                        }
+                    }
+                }
+            } else if (remHp < maxH * 0.18) {
+                score += 32.0;
+            }
+        }
+    }
+
+    if (kills >= ctx->totalAliveEnemies && ctx->totalAliveEnemies > 0) {
+        score += 100000.0;
+    } else if (kills >= 2) {
+        score += (double)(kills * kills) * 180.0;
+    }
+
+    if (totalEnemyHits >= 2) {
+        score += (double)(totalEnemyHits * totalEnemyHits) * ((actU->flags & HFLAG_BARBARIAN) ? 28.0 : 14.0);
+    }
+    if (((actU->flags & HFLAG_GOBLIN) || (actU->flags & HFLAG_WALL_BONUS)) && wallBounces >= 1 && hitsDealt[ctx->activeIdx] >= 1) {
+        score += 36.0 * (double)wallBounces;
+    }
+
+    if (kills < ctx->totalAliveEnemies) {
+        for (int e = 0; e < ctx->unitCount; e++) {
+            if (!ctx->units[e].isEnemy || !ctx->units[e].alive || simHp[e] <= 0.0 || !ctx->units[e].isNextEnemy) continue;
+            double ex = (double)ctx->posX[e * MAX_TICKS + maxTick];
+            double ey = (double)ctx->posY[e * MAX_TICKS + maxTick];
+            int closeAllies = 0;
+            for (int a = 0; a < ctx->unitCount; a++) {
+                if (ctx->units[a].isAlly && ctx->units[a].alive) {
+                    double ax = (double)ctx->posX[a * MAX_TICKS + maxTick];
+                    double ay = (double)ctx->posY[a * MAX_TICKS + maxTick];
+                    if (hypot(ax - ex, ay - ey) < 700.0) closeAllies++;
+                }
+            }
+            if (closeAllies >= 2) score -= 28.0 * (double)(closeAllies - 1);
+        }
+    }
+
+    if (totalEnemyHits == 0 && !(actU->flags & HFLAG_ALLY_BUFFER)) {
+        score -= 1000.0;
+    }
+
+    // Записываем траектории активного, сдвинутых союзников и врагов для ЛИН
+    if (recordOut) {
+        int stride = (maxTick > (MAX_PATH_PTS - 2)) ? (maxTick / (MAX_PATH_PTS - 2)) : 1;
+        if (stride < 1) stride = 1;
+        int pLen = 0;
+        for (int t = 0; t <= maxTick && pLen < MAX_PATH_PTS; t++) {
+            if ((t % stride == 0) || t == maxTick) {
+                recordOut->path[pLen].x = ctx->posX[ctx->activeIdx * MAX_TICKS + t];
+                recordOut->path[pLen].y = ctx->posY[ctx->activeIdx * MAX_TICKS + t];
+                pLen++;
+            }
+        }
+        recordOut->pathLen = pLen;
+
+        recordOut->allyPathCount = 0;
+        recordOut->enemyPathCount = 0;
+        int subStride = (maxTick > 44) ? (maxTick / 44) : 1;
+        if (subStride < 1) subStride = 1;
+        for (int u = 0; u < ctx->unitCount; u++) {
+            if (u == ctx->activeIdx || !moved[u]) continue;
+            if (ctx->units[u].isAlly && recordOut->allyPathCount < 4) {
+                int slot = recordOut->allyPathCount++;
+                int n = 0;
+                for (int t = 0; t <= maxTick && n < 48; t++) {
+                    if ((t % subStride == 0) || t == maxTick) {
+                        recordOut->allyPaths[slot][n].x = ctx->posX[u * MAX_TICKS + t];
+                        recordOut->allyPaths[slot][n].y = ctx->posY[u * MAX_TICKS + t];
+                        n++;
+                    }
+                }
+                recordOut->allyPathLens[slot] = n;
+            } else if (ctx->units[u].isEnemy && recordOut->enemyPathCount < 4) {
+                int slot = recordOut->enemyPathCount++;
+                int n = 0;
+                for (int t = 0; t <= maxTick && n < 48; t++) {
+                    if ((t % subStride == 0) || t == maxTick) {
+                        recordOut->enemyPaths[slot][n].x = ctx->posX[u * MAX_TICKS + t];
+                        recordOut->enemyPaths[slot][n].y = ctx->posY[u * MAX_TICKS + t];
+                        n++;
+                    }
+                }
+                recordOut->enemyPathLens[slot] = n;
+            }
+        }
+    }
+
+    eo.score = score;
+    eo.kills = kills;
+    eo.totalDmg = totalDmg;
+    eo.enemyHits = totalEnemyHits;
+    eo.wallBounces = wallBounces;
+    return eo;
+}
+
+static void addUniqueAngle(double *arr, int *cnt, int maxCnt, double ang) {
+    if (*cnt >= maxCnt) return;
+    while (ang > M_PI)  ang -= 2.0 * M_PI;
+    while (ang < -M_PI) ang += 2.0 * M_PI;
+    for (int i = 0; i < *cnt; i++) {
+        double d = fabs(atan2(sin(ang - arr[i]), cos(ang - arr[i])));
+        if (d < 0.015) return;
+    }
+    arr[(*cnt)++] = ang;
+}
+
+static S4MoveResult computeGodMove(void) {
+    S4MoveResult res = {0};
+    if (!initIL2API()) {
+        snprintf(res.status, sizeof(res.status), "Нет IL2CPP API");
+        return res;
+    }
+
+    double tStart = nowMs();
+    void *engine = callCached(gApi.m_getEngine, NULL, NULL, NULL);
+    if (!engine) {
+        snprintf(res.status, sizeof(res.status), "Зайди в матч");
+        return res;
+    }
+
+    int16_t ownerIdx = callInt16(engine, "get_OwnerIndex");
+    void *unitOnTurn = callM(engine, "get_UnitOnTurn", 0, NULL, NULL);
+    void *matchModel = readFieldPtr(engine, "matchModel");
+    void *turnState  = readFieldPtr(engine, "turnState");
+    void *physics    = readFieldPtr(engine, "physics");
+    void *world      = physics ? readFieldPtr(physics, "world") : NULL;
+    void *scene      = physics ? readFieldPtr(physics, "scene") : NULL;
+
+    if (!unitOnTurn || !turnState || !world || !scene) {
+        snprintf(res.status, sizeof(res.status), "Жду арену...");
+        return res;
+    }
+
+    S4SimCtx ctx = {0};
+    ctx.engine = engine;
+    ctx.world = world;
+    ctx.origScene = scene;
+    ctx.reusableCloneID = -1;
+    ctx.activeRawUnit = unitOnTurn;
+    ctx.activeIdx = -1;
+    ctx.activeActorID = -1;
+    ctx.arenaHalfW = 1900.0;
+    ctx.arenaHalfH = 2600.0;
+    ctx.posX = (int32_t *)calloc((size_t)(MAX_UNITS * MAX_TICKS), sizeof(int32_t));
+    ctx.posY = (int32_t *)calloc((size_t)(MAX_UNITS * MAX_TICKS), sizeof(int32_t));
+    if (!ctx.posX || !ctx.posY) {
+        free(ctx.posX); free(ctx.posY);
+        snprintf(res.status, sizeof(res.status), "Нет памяти");
+        return res;
+    }
+
+    if (matchModel) {
+        void *ts = readFieldPtr(matchModel, "tableSetup");
+        if (ts) {
+            int32_t tw = callInt(ts, "get_Width");
+            int32_t th = callInt(ts, "get_Height");
+            if (tw > 1000 && tw < 20000) ctx.arenaHalfW = (double)tw * 0.5;
+            if (th > 1000 && th < 20000) ctx.arenaHalfH = (double)th * 0.5;
+        }
+    }
+
+    int16_t nextEnemyUnitIdx = -1;
+    if (matchModel) {
+        int32_t oppIdx = (ownerIdx == 0) ? 1 : 0;
+        int32_t zero = 0;
+        void *iArgs[2] = { &oppIdx, &zero };
+        void *nextOpp = callM(matchModel, "GetNextUnitInInitiative", 2, iArgs, NULL);
+        if (nextOpp) nextEnemyUnitIdx = callInt16(nextOpp, "get_UnitIndex");
+    }
+
+    int16_t activeUIdx = callInt16(unitOnTurn, "get_UnitIndex");
+    int32_t uCount = callInt(turnState, "get_MatchUnitCount");
+    int nEnemies = 0;
+
+    for (int32_t i = 0; i <= uCount + 3 && ctx.unitCount < MAX_UNITS; i++) {
+        void *arg[1] = { &i };
+        void *u = callM(turnState, "GetUnitAt", 1, arg, NULL);
+        if (!u) continue;
+        int16_t uid = callInt16(u, "get_UnitIndex");
+        BOOL dup = NO;
+        for (int k = 0; k < ctx.unitCount; k++) if (ctx.units[k].unitIndex == uid) { dup = YES; break; }
+        if (dup) continue;
+
+        S4UnitInfo info = {0};
+        info.unitIndex   = uid;
+        info.playerIndex = callInt16(u, "get_PlayerIndex");
+        info.hp          = callInt(u, "get_Health");
+        info.maxHp       = callInt(u, "get_TotalHealth");
+        info.damage      = callInt(u, "get_Damage");
+        info.mass        = callInt(u, "get_Mass");
+        info.radius      = callInt(u, "get_Diameter") / 2;
+        info.pos         = callVec2(u, "get_Position");
+        info.alive       = callBool(u, "get_IsAlive") && (info.hp > 0);
+        info.playable    = callBool(u, "get_IsPlayable");
+        info.isShared    = callBool(u, "get_IsSharedUnit") || (!info.playable && info.maxHp <= 0);
+        info.isAlly      = !info.isShared && (info.playerIndex == ownerIdx);
+        info.isEnemy     = !info.isShared && (info.playerIndex != ownerIdx);
+        info.hasEnchant  = (callM(u, "get_Enchant", 0, NULL, NULL) != NULL);
+        info.isNextEnemy = (info.isEnemy && uid == nextEnemyUnitIdx);
+        info.rawUnit     = u;
+        il2StrToC(callM(u, "get_Key", 0, NULL, NULL), info.key, sizeof(info.key));
+        info.flags = classifyHeroKey(info.key);
+
+        int32_t uid32 = uid;
+        void *aArg[1] = { &uid32 };
+        void *actor = callM(turnState, "GetUnitActor", 1, aArg, NULL);
+        info.actorID            = actor ? callInt(actor, "get_ID") : -1;
+        info.externalID         = actor ? callByte(actor, "get_ExternalIdentifier") : 0;
+        info.collisionBehaviour = actor ? callInt(actor, "get_CollisionBehaviour") : 0;
+        if (info.isShared) {
+            info.sharedKind = classifySharedObject(info.key, info.collisionBehaviour);
+            if (info.radius <= 0) info.radius = 220;
+        }
+
+        int slot = ctx.unitCount++;
+        ctx.units[slot] = info;
+        if (uid == activeUIdx) { ctx.activeIdx = slot; ctx.activeActorID = info.actorID; }
+        if (info.isEnemy && info.alive) nEnemies++;
+    }
+    ctx.totalAliveEnemies = nEnemies;
+
+    if (ctx.activeIdx < 0 || ctx.activeActorID < 0 || nEnemies == 0) {
+        free(ctx.posX); free(ctx.posY);
+        snprintf(res.status, sizeof(res.status), "Нет цели (вр:%d)", nEnemies);
+        return res;
+    }
+
+    void *engCls = gApi.obj_get_class(engine);
+    void *wldCls = gApi.obj_get_class(world);
+    void *scnCls = gApi.obj_get_class(scene);
+    ctx.m_transformForce   = gApi.cls_get_method(engCls, "TransformForce", 2);
+    ctx.m_worldSceneAdd    = gApi.cls_get_method(wldCls, "SceneAdd", 1);
+    ctx.m_worldSceneRemove = gApi.cls_get_method(wldCls, "SceneRemove", 1);
+    ctx.m_worldRunSim      = gApi.cls_get_method(wldCls, "RunSimulation", 6);
+    ctx.m_sceneClone       = gApi.cls_get_method(scnCls, "Clone", 0);
+    ctx.m_sceneUpdateClone = gApi.cls_get_method(scnCls, "UpdateSimulationClone", 1);
+    ctx.m_sceneDestroy     = gApi.cls_get_method(scnCls, "Destroy", 0);
+    ctx.m_sceneGetActor    = gApi.cls_get_method(scnCls, "GetActor", 1);
+    ctx.m_sceneClearEvents = gApi.cls_get_method(scnCls, "ClearLastEvents", 0);
+
+    int32_t aid0 = ctx.activeActorID;
+    void *idArg0[1] = { &aid0 };
+    void *origBall = callCached(ctx.m_sceneGetActor, scene, idArg0, NULL);
+    if (origBall) {
+        ctx.m_ballGetPos = gApi.cls_get_method(gApi.obj_get_class(origBall), "get_Position", 0);
+    }
+
+    if (!initReusableShotData(&ctx) || !ctx.m_worldRunSim) {
+        free(ctx.posX); free(ctx.posY);
+        snprintf(res.status, sizeof(res.status), "Нет RunSimulation");
+        return res;
+    }
+
+    if (ctx.m_sceneClone && ctx.m_sceneUpdateClone && ctx.m_worldSceneAdd) {
+        BOOL okC = NO;
+        void *rc = callCached(ctx.m_sceneClone, scene, NULL, &okC);
+        if (okC && rc) {
+            if (!*(void **)((uint8_t *)rc + 0x70)) {
+                *(void **)((uint8_t *)rc + 0x70) = *(void **)((uint8_t *)scene + 0x70);
+            }
+            void *aA[1] = { rc };
+            void *rID = callCached(ctx.m_worldSceneAdd, world, aA, &okC);
+            if (okC && rID) {
+                ctx.reusableClone = rc;
+                ctx.reusableCloneID = *(int32_t *)gApi.unbox(rID);
+                ctx.canReuseClone = YES;
+            }
+        }
+    }
+
+    S4Vec2Int actP = ctx.units[ctx.activeIdx].pos;
+    if (ctx.canReuseClone && ctx.m_ballGetPos) {
+        evaluateAngle(&ctx, atan2((double)(-actP.y), (double)(-actP.x)), NULL);
+        void *uA[1] = { scene };
+        callCached(ctx.m_sceneUpdateClone, ctx.reusableClone, uA, NULL);
+        void *bAfter = callCached(ctx.m_sceneGetActor, ctx.reusableClone, idArg0, NULL);
+        BOOL okP = NO;
+        void *rp = bAfter ? callCached(ctx.m_ballGetPos, bAfter, NULL, &okP) : NULL;
+        if (!okP || !rp) {
+            ctx.canReuseClone = NO;
+        } else {
+            S4Vec2Int pr = *(S4Vec2Int *)gApi.unbox(rp);
+            if (abs(pr.x - actP.x) > 4 || abs(pr.y - actP.y) > 4) ctx.canReuseClone = NO;
+        }
+    }
+
+    // === ЭТАП 1: БИЛЬЯРДНЫЕ УГЛЫ + ПОЛНЫЙ 360° ПРОЧЁС (ШАГ 2°) ===
+    double candAngles[320];
+    int nCand = 0;
+
+    for (int e = 0; e < ctx.unitCount; e++) {
+        if (!ctx.units[e].isEnemy || !ctx.units[e].alive) continue;
+        double ex = (double)ctx.units[e].pos.x, ey = (double)ctx.units[e].pos.y;
+        double aE = atan2(ey - (double)actP.y, ex - (double)actP.x);
+        addUniqueAngle(candAngles, &nCand, 320, aE);
+        addUniqueAngle(candAngles, &nCand, 320, aE + 3.0 * M_PI / 180.0);
+        addUniqueAngle(candAngles, &nCand, 320, aE - 3.0 * M_PI / 180.0);
+
+        double hitDE = (double)(ctx.units[ctx.activeIdx].radius + ctx.units[e].radius);
+        for (int a = 0; a < ctx.unitCount; a++) {
+            if (!ctx.units[a].isAlly || !ctx.units[a].alive || a == ctx.activeIdx) continue;
+            double dx = (double)ctx.units[a].pos.x - ex;
+            double dy = (double)ctx.units[a].pos.y - ey;
+            double d = hypot(dx, dy);
+            if (d > 10.0) {
+                double gx = ex - (dx / d) * hitDE, gy = ey - (dy / d) * hitDE;
+                addUniqueAngle(candAngles, &nCand, 320, atan2(gy - (double)actP.y, gx - (double)actP.x));
+            }
+        }
+    }
+    for (int a = 0; a < ctx.unitCount; a++) {
+        if (!ctx.units[a].isAlly || !ctx.units[a].alive || a == ctx.activeIdx) continue;
+        double ax = (double)ctx.units[a].pos.x, ay = (double)ctx.units[a].pos.y;
+        double hitDA = (double)(ctx.units[ctx.activeIdx].radius + ctx.units[a].radius);
+        for (int e = 0; e < ctx.unitCount; e++) {
+            if (!ctx.units[e].isEnemy || !ctx.units[e].alive) continue;
+            double dx = (double)ctx.units[e].pos.x - ax;
+            double dy = (double)ctx.units[e].pos.y - ay;
+            double d = hypot(dx, dy);
+            if (d > 10.0) {
+                double gx = ax - (dx / d) * hitDA, gy = ay - (dy / d) * hitDA;
+                addUniqueAngle(candAngles, &nCand, 320, atan2(gy - (double)actP.y, gx - (double)actP.x));
+            }
+        }
+    }
+
+    for (int deg = 0; deg < 360; deg += 2) {
+        addUniqueAngle(candAngles, &nCand, 320, (double)deg * M_PI / 180.0);
+    }
+
+    double topScores[6];
+    double topAngles[6];
+    for (int t = 0; t < 6; t++) { topScores[t] = -1e9; topAngles[t] = 0.0; }
+
+    S4EvalOut bestEo = {0};
+    bestEo.score = -1e9;
+    double bestAngle = candAngles[0];
+    int simCount = 0;
+
+    for (int c = 0; c < nCand; c++) {
+        if (c >= 180 && nowMs() - tStart > 580.0) break;
+        S4EvalOut eo = evaluateAngle(&ctx, candAngles[c], NULL);
+        simCount++;
+        if (eo.score > bestEo.score) {
+            bestEo = eo;
+            bestAngle = candAngles[c];
+        }
+        for (int t = 0; t < 6; t++) {
+            if (eo.score > topScores[t]) {
+                BOOL near = NO;
+                for (int prev = 0; prev < t; prev++) {
+                    double diff = fabs(atan2(sin(candAngles[c] - topAngles[prev]), cos(candAngles[c] - topAngles[prev])));
+                    if (diff < 0.065) { near = YES; break; }
+                }
+                if (!near) {
+                    for (int s = 5; s > t; s--) { topScores[s] = topScores[s-1]; topAngles[s] = topAngles[s-1]; }
+                    topScores[t] = eo.score;
+                    topAngles[t] = candAngles[c];
+                }
+                break;
+            }
+        }
+    }
+
+    // === ЭТАП 2: ЗУМ ПО ТОП-6 ПИКАМ (±1.5°, ШАГ 0.3°) ===
+    double stage2Angles[2] = { bestAngle, bestAngle };
+    double stage2Scores[2] = { bestEo.score, -1e9 };
+    for (int t = 0; t < 6; t++) {
+        if (topScores[t] <= -1e8) continue;
+        for (int st = -5; st <= 5; st++) {
+            if (st == 0) continue;
+            if (nowMs() - tStart > 820.0) break;
+            double ang = topAngles[t] + (double)st * (0.30 * M_PI / 180.0);
+            S4EvalOut eo = evaluateAngle(&ctx, ang, NULL);
+            simCount++;
+            if (eo.score > bestEo.score) {
+                bestEo = eo;
+                bestAngle = ang;
+            }
+            if (eo.score > stage2Scores[0]) {
+                double d0 = fabs(atan2(sin(ang - stage2Angles[0]), cos(ang - stage2Angles[0])));
+                if (d0 > 0.05) { stage2Scores[1] = stage2Scores[0]; stage2Angles[1] = stage2Angles[0]; }
+                stage2Scores[0] = eo.score; stage2Angles[0] = ang;
+            } else if (eo.score > stage2Scores[1]) {
+                double d0 = fabs(atan2(sin(ang - stage2Angles[0]), cos(ang - stage2Angles[0])));
+                if (d0 > 0.05) { stage2Scores[1] = eo.score; stage2Angles[1] = ang; }
+            }
+        }
+    }
+
+    // === ЭТАП 3: ХИРУРГИЧЕСКАЯ ДОВОДКА ±0.40° (ШАГ 0.08°) + УСТОЙЧИВОСТЬ ===
+    double bestRobust = -1e9;
+    int nPeaks = (stage2Scores[1] > stage2Scores[0] * 0.85) ? 2 : 1;
+    for (int p = 0; p < nPeaks; p++) {
+        double mAng[11];
+        S4EvalOut mEo[11];
+        int mCnt = 0;
+        for (int st = -5; st <= 5; st++) {
+            if (nowMs() - tStart > 960.0) break;
+            double ang = stage2Angles[p] + (double)st * (0.08 * M_PI / 180.0);
+            mAng[mCnt] = ang;
+            mEo[mCnt]  = evaluateAngle(&ctx, ang, NULL);
+            simCount++;
+            mCnt++;
+        }
+        for (int i = 0; i < mCnt; i++) {
+            double l1 = (i > 0) ? mEo[i - 1].score : mEo[i].score;
+            double r1 = (i + 1 < mCnt) ? mEo[i + 1].score : mEo[i].score;
+            double l2 = (i > 1) ? mEo[i - 2].score : l1;
+            double r2 = (i + 2 < mCnt) ? mEo[i + 2].score : r1;
+            double robust = mEo[i].score * 0.62 + (l1 + r1) * 0.14 + (l2 + r2) * 0.05;
+            if (robust > bestRobust) {
+                bestRobust = robust;
+                bestEo = mEo[i];
+                bestAngle = mAng[i];
+            }
+        }
+    }
+
+    // Финальный прогон победителя с записью траекторий всех сдвинутых шаров
+    S4EvalOut finalEo = evaluateAngle(&ctx, bestAngle, &res);
+
+    if (ctx.reusableCloneID >= 0 && ctx.m_worldSceneRemove) {
+        void *remArg[1] = { &ctx.reusableCloneID };
+        callCached(ctx.m_worldSceneRemove, world, remArg, NULL);
+    }
+    if (ctx.reusableClone && ctx.m_sceneDestroy) {
+        callCached(ctx.m_sceneDestroy, ctx.reusableClone, NULL, NULL);
+    }
+    free(ctx.posX);
+    free(ctx.posY);
+
+    res.ok = YES;
+    res.bestAngle = bestAngle;
+    res.bestScore = finalEo.score;
+    res.kills = finalEo.kills;
+    res.totalDmg = finalEo.totalDmg;
+    res.enemyHits = finalEo.enemyHits;
+    res.allyComboHits = finalEo.allyComboHits;
+    res.simCount = simCount;
+    res.ownerIdx = ownerIdx;
+    res.activeIdx = ctx.activeIdx;
+    res.unitCount = ctx.unitCount;
+    memcpy(res.units, ctx.units, sizeof(res.units));
+    memcpy(res.killedMask, finalEo.killedMask, sizeof(res.killedMask));
+    memcpy(res.hitMask, finalEo.hitMask, sizeof(res.hitMask));
+    memcpy(res.allyComboMask, finalEo.allyComboMask, sizeof(res.allyComboMask));
+
+    double elapsed = nowMs() - tStart;
+    snprintf(res.status, sizeof(res.status), "%s | Уб:%d Ур:%d Х:%d С:%d | %dсл %.0fмс",
+             ctx.units[ctx.activeIdx].key, finalEo.kills, finalEo.totalDmg, finalEo.enemyHits,
+             finalEo.allyComboHits, simCount, elapsed);
+    return res;
+}
+
+// ================= ЭМУЛЯЦИЯ ТОЧНОГО СВАЙПА И ИНТЕРФЕЙС =================
+@interface S4FakeTouch : UITouch
+@property (nonatomic, assign) CGPoint s4Loc;
+@property (nonatomic, assign) CGPoint s4Prev;
+@property (nonatomic, assign) UITouchPhase s4Phase;
+@property (nonatomic, assign) NSTimeInterval s4Time;
+@property (nonatomic, weak) UIWindow *s4Win;
+@property (nonatomic, weak) UIView *s4View;
 @end
-@implementation S4Pass
+
+@implementation S4FakeTouch
+- (CGPoint)locationInView:(UIView *)v {
+    return (!v || !self.s4Win) ? self.s4Loc : [v convertPoint:self.s4Loc fromView:self.s4Win];
+}
+- (CGPoint)previousLocationInView:(UIView *)v {
+    return (!v || !self.s4Win) ? self.s4Prev : [v convertPoint:self.s4Prev fromView:self.s4Win];
+}
+- (UITouchPhase)phase { return self.s4Phase; }
+- (NSTimeInterval)timestamp { return self.s4Time; }
+- (NSUInteger)tapCount { return 1; }
+- (UIWindow *)window { return self.s4Win; }
+- (UIView *)view { return self.s4View; }
+- (UITouchType)type { return UITouchTypeDirect; }
+- (CGFloat)majorRadius { return 16.0; }
+- (CGFloat)majorRadiusTolerance { return 5.0; }
+- (CGFloat)force { return 0.0; }
+- (CGFloat)maximumPossibleForce { return 0.0; }
+@end
+
+@interface S4FakeEvent : UIEvent
+@property (nonatomic, strong) NSSet<UITouch *> *s4Touches;
+@property (nonatomic, assign) NSTimeInterval s4Time;
+@end
+
+@implementation S4FakeEvent
+- (UIEventType)type { return UIEventTypeTouches; }
+- (UIEventSubtype)subtype { return UIEventSubtypeNone; }
+- (NSTimeInterval)timestamp { return self.s4Time; }
+- (NSSet<UITouch *> *)allTouches { return self.s4Touches; }
+- (NSSet<UITouch *> *)touchesForWindow:(UIWindow *)w { return self.s4Touches; }
+- (NSSet<UITouch *> *)touchesForView:(UIView *)v { return self.s4Touches; }
+- (NSArray<UITouch *> *)coalescedTouchesForTouch:(UITouch *)t { return t ? @[t] : @[]; }
+- (NSArray<UITouch *> *)predictedTouchesForTouch:(UITouch *)t { return @[]; }
+@end
+
+@interface S4PassView : UIView
+@end
+@implementation S4PassView
 - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
-    UIView *h = [super hitTest:p withEvent:e];
-    return (h == self) ? nil : h;
+    UIView *hit = [super hitTest:p withEvent:e];
+    return (hit == self) ? nil : hit;
 }
 @end
 
-@interface S4Diag : NSObject
-@property (nonatomic, strong) S4Pass *ov;
-@property (nonatomic, strong) UIButton *btn;
-@property (nonatomic, strong) UILabel *liveLbl;
-@property (nonatomic, strong) UITextView *tv;
-@property (nonatomic, strong) UIButton *xBtn;
-@property (nonatomic, assign) int32_t maxPullMag;
-@property (nonatomic, assign) S4Vec2Int lastPullVec;
-@property (nonatomic, copy) NSString *ctrlFound;
+@interface S4GodBot : NSObject
+@property (nonatomic, strong) S4PassView *overlay;
+@property (nonatomic, strong) CAShapeLayer *pathLayer;
+@property (nonatomic, strong) CAShapeLayer *allyPathLayer;
+@property (nonatomic, strong) CAShapeLayer *enemyPathLayer;
+@property (nonatomic, strong) CAShapeLayer *dotLayer;
+@property (nonatomic, strong) CAShapeLayer *killLayer;
+@property (nonatomic, strong) CAShapeLayer *allyLayer;
+@property (nonatomic, strong) UIButton *goBtn;
+@property (nonatomic, strong) UIButton *lineBtn;
+@property (nonatomic, strong) UIButton *cfgBtn;
+@property (nonatomic, strong) UILabel *statusLbl;
+@property (nonatomic, strong) UIView *panel;
+@property (nonatomic, strong) UIButton *autoPlayBtn;
+@property (nonatomic, weak) UIWindow *gameWindow;
+@property (nonatomic, weak) UIView *gameView;
+@property (nonatomic, assign) BOOL busy;
+@property (nonatomic, assign) BOOL autoPlay;
+@property (nonatomic, assign) int16_t lastAutoTurnID;
 @end
 
-@implementation S4Diag
+static IMP gOrigSendEvent = NULL;
+
+@implementation S4GodBot
+
 + (instancetype)shared {
-    static S4Diag *s = nil;
-    static dispatch_once_t o;
-    dispatch_once(&o, ^{ s = [S4Diag new]; });
-    return s;
+    static S4GodBot *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [S4GodBot new]; });
+    return inst;
 }
 
-- (void)attach:(UIWindow *)win {
-    if (self.ov || !win) return;
-    self.ov = [[S4Pass alloc] initWithFrame:win.bounds];
-    self.ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [win addSubview:self.ov];
+- (instancetype)init {
+    if (self = [super init]) {
+        _autoPlay = NO;
+        _lastAutoTurnID = -999;
+    }
+    return self;
+}
 
-    CGFloat w = win.bounds.size.width;
-    self.btn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.btn.frame = CGRectMake(w - 92, 52, 80, 30);
-    [self.btn setTitle:@"DIAG" forState:UIControlStateNormal];
-    [self.btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.btn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    self.btn.backgroundColor = [UIColor colorWithRed:0.9 green:0.35 blue:0.1 alpha:0.95];
-    self.btn.layer.cornerRadius = 15;
-    [self.btn addTarget:self action:@selector(runDiag) forControlEvents:UIControlEventTouchUpInside];
-    [self.ov addSubview:self.btn];
+- (UIButton *)mkBtn:(NSString *)t frame:(CGRect)f sel:(SEL)s bg:(UIColor *)c {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = f;
+    [b setTitle:t forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
+    b.backgroundColor = c;
+    b.layer.cornerRadius = 8;
+    [b addTarget:self action:s forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
 
-    self.liveLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 52, w - 112, 30)];
-    self.liveLbl.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.82];
-    self.liveLbl.textColor = [UIColor colorWithRed:1.0 green:0.9 blue:0.3 alpha:1.0];
-    self.liveLbl.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightMedium];
-    self.liveLbl.textAlignment = NSTextAlignmentCenter;
-    self.liveLbl.layer.cornerRadius = 8;
-    self.liveLbl.clipsToBounds = YES;
-    self.liveLbl.text = @"Потяни рогатку 100%, потом жми DIAG";
-    [self.ov addSubview:self.liveLbl];
+- (void)attachToWindow:(UIWindow *)window {
+    if (self.overlay || !window) return;
+    self.gameWindow = window;
 
-    self.tv = [[UITextView alloc] initWithFrame:CGRectMake(8, 90, w - 16, 460)];
-    self.tv.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.94];
-    self.tv.textColor = [UIColor colorWithRed:0.4 green:1.0 blue:0.55 alpha:1.0];
-    self.tv.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightRegular];
-    self.tv.editable = NO;
-    self.tv.layer.cornerRadius = 10;
-    self.tv.hidden = YES;
-    [self.ov addSubview:self.tv];
+    self.overlay = [[S4PassView alloc] initWithFrame:window.bounds];
+    self.overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [window addSubview:self.overlay];
 
-    self.xBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.xBtn.frame = CGRectMake(w - 38, 96, 26, 26);
-    [self.xBtn setTitle:@"✕" forState:UIControlStateNormal];
-    [self.xBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.xBtn.backgroundColor = [UIColor colorWithRed:0.8 green:0.2 blue:0.2 alpha:0.9];
-    self.xBtn.layer.cornerRadius = 13;
-    self.xBtn.hidden = YES;
-    [self.xBtn addTarget:self action:@selector(hideTV) forControlEvents:UIControlEventTouchUpInside];
-    [self.ov addSubview:self.xBtn];
+    self.enemyPathLayer = [CAShapeLayer layer];
+    self.enemyPathLayer.fillColor = [UIColor clearColor].CGColor;
+    self.enemyPathLayer.strokeColor = [UIColor colorWithRed:1.0 green:0.55 blue:0.1 alpha:0.85].CGColor;
+    self.enemyPathLayer.lineWidth = 2.2;
+    self.enemyPathLayer.lineDashPattern = @[@5, @4];
+    [self.overlay.layer addSublayer:self.enemyPathLayer];
 
-    [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *t) {
-        [self pollAimForce];
+    self.allyPathLayer = [CAShapeLayer layer];
+    self.allyPathLayer.fillColor = [UIColor clearColor].CGColor;
+    self.allyPathLayer.strokeColor = [UIColor colorWithRed:0.15 green:0.88 blue:1.0 alpha:0.9].CGColor;
+    self.allyPathLayer.lineWidth = 2.6;
+    self.allyPathLayer.lineDashPattern = @[@6, @3];
+    [self.overlay.layer addSublayer:self.allyPathLayer];
+
+    self.pathLayer = [CAShapeLayer layer];
+    self.pathLayer.fillColor = [UIColor clearColor].CGColor;
+    self.pathLayer.strokeColor = [UIColor colorWithRed:0.15 green:1.0 blue:0.35 alpha:0.96].CGColor;
+    self.pathLayer.lineWidth = 3.2;
+    self.pathLayer.lineCap = kCALineCapRound;
+    self.pathLayer.lineJoin = kCALineJoinRound;
+    [self.overlay.layer addSublayer:self.pathLayer];
+
+    self.killLayer = [CAShapeLayer layer];
+    self.killLayer.fillColor = [UIColor colorWithRed:1.0 green:0.15 blue:0.15 alpha:0.25].CGColor;
+    self.killLayer.strokeColor = [UIColor colorWithRed:1.0 green:0.2 blue:0.2 alpha:0.95].CGColor;
+    self.killLayer.lineWidth = 2.6;
+    [self.overlay.layer addSublayer:self.killLayer];
+
+    self.allyLayer = [CAShapeLayer layer];
+    self.allyLayer.fillColor = [UIColor colorWithRed:0.1 green:0.85 blue:1.0 alpha:0.20].CGColor;
+    self.allyLayer.strokeColor = [UIColor colorWithRed:0.1 green:0.88 blue:1.0 alpha:0.95].CGColor;
+    self.allyLayer.lineWidth = 2.4;
+    [self.overlay.layer addSublayer:self.allyLayer];
+
+    self.dotLayer = [CAShapeLayer layer];
+    self.dotLayer.fillColor = [UIColor colorWithRed:1.0 green:0.85 blue:0.1 alpha:0.95].CGColor;
+    self.dotLayer.strokeColor = [UIColor blackColor].CGColor;
+    self.dotLayer.lineWidth = 1.2;
+    [self.overlay.layer addSublayer:self.dotLayer];
+
+    CGFloat w = window.bounds.size.width;
+    self.goBtn = [self mkBtn:@"ХОД" frame:CGRectMake(w - 154, 52, 52, 30)
+                         sel:@selector(onTapGo)
+                          bg:[UIColor colorWithRed:0.1 green:0.72 blue:0.28 alpha:0.95]];
+    self.goBtn.layer.cornerRadius = 15;
+    [self.overlay addSubview:self.goBtn];
+
+    self.lineBtn = [self mkBtn:@"ЛИН" frame:CGRectMake(w - 98, 52, 50, 30)
+                           sel:@selector(onTapLine)
+                            bg:[UIColor colorWithRed:0.15 green:0.48 blue:0.88 alpha:0.95]];
+    self.lineBtn.layer.cornerRadius = 15;
+    [self.overlay addSubview:self.lineBtn];
+
+    self.cfgBtn = [self mkBtn:@"⚙" frame:CGRectMake(w - 44, 52, 30, 30)
+                          sel:@selector(togglePanel)
+                           bg:[UIColor colorWithWhite:0.14 alpha:0.9]];
+    self.cfgBtn.layer.cornerRadius = 15;
+    [self.overlay addSubview:self.cfgBtn];
+
+    self.statusLbl = [[UILabel alloc] initWithFrame:CGRectMake(w - 280, 86, 266, 20)];
+    self.statusLbl.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.84];
+    self.statusLbl.textColor = [UIColor colorWithRed:0.45 green:1.0 blue:0.55 alpha:1.0];
+    self.statusLbl.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightMedium];
+    self.statusLbl.textAlignment = NSTextAlignmentCenter;
+    self.statusLbl.layer.cornerRadius = 6;
+    self.statusLbl.clipsToBounds = YES;
+    self.statusLbl.text = @"GOD-AI v4 (360° SimData)";
+    [self.overlay addSubview:self.statusLbl];
+
+    self.panel = [[UIView alloc] initWithFrame:CGRectMake(w - 210, 112, 196, 74)];
+    self.panel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
+    self.panel.layer.cornerRadius = 12;
+    self.panel.hidden = YES;
+    [self.overlay addSubview:self.panel];
+
+    self.autoPlayBtn = [self mkBtn:@"Авто-бой: ВЫКЛ" frame:CGRectMake(10, 10, 176, 28)
+                               sel:@selector(toggleAutoPlay)
+                                bg:[UIColor colorWithWhite:0.25 alpha:1.0]];
+    [self.panel addSubview:self.autoPlayBtn];
+
+    [self.panel addSubview:[self mkBtn:@"Скрыть линии" frame:CGRectMake(10, 44, 176, 22)
+                                   sel:@selector(clearLines) bg:[UIColor colorWithWhite:0.18 alpha:1.0]]];
+
+    [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *t) {
+        [self autoPlayTick];
     }];
 }
 
-- (void)hideTV { self.tv.hidden = YES; self.xBtn.hidden = YES; }
+- (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
+- (void)clearLines {
+    self.pathLayer.path      = NULL;
+    self.allyPathLayer.path  = NULL;
+    self.enemyPathLayer.path = NULL;
+    self.dotLayer.path       = NULL;
+    self.killLayer.path      = NULL;
+    self.allyLayer.path      = NULL;
+}
 
-- (void)pollAimForce {
-    if (!initApi() || !gA.m_findObjByType || !gA.cls_get_type || !gA.type_get_object) return;
-    void *clsArr[2] = { gA.c_rmc, gA.c_mtv };
-    const char *names[2] = { "rMC", "MTV" };
-    for (int i = 0; i < 2; i++) {
-        if (!clsArr[i]) continue;
-        void *t = gA.cls_get_type(clsArr[i]);
-        void *st = t ? gA.type_get_object(t) : NULL;
-        if (!st) continue;
-        void *a[1] = { st };
-        void *exc = NULL;
-        void *ctrl = gA.invoke(gA.m_findObjByType, NULL, a, &exc);
-        if (exc || !ctrl) continue;
-        self.ctrlFound = [NSString stringWithUTF8String:names[i]];
-        void *ti = fPtr(ctrl, "currentTurnInput");
-        if (!ti) continue;
-        S4Vec2Int fv = cV2(ti, "get_Force");
-        int32_t mag = (int32_t)llround(hypot((double)fv.x, (double)fv.y));
-        if (mag > 0) {
-            self.lastPullVec = fv;
-            if (mag > self.maxPullMag) self.maxPullMag = mag;
-            self.liveLbl.text = [NSString stringWithFormat:@"%s F=(%d,%d) mag=%d max=%d",
-                                 names[i], fv.x, fv.y, mag, self.maxPullMag];
+- (void)toggleAutoPlay {
+    self.autoPlay = !self.autoPlay;
+    [self.autoPlayBtn setTitle:(self.autoPlay ? @"Авто-бой: ВКЛ" : @"Авто-бой: ВЫКЛ") forState:UIControlStateNormal];
+    self.autoPlayBtn.backgroundColor = self.autoPlay
+        ? [UIColor colorWithRed:0.82 green:0.32 blue:0.12 alpha:1.0]
+        : [UIColor colorWithWhite:0.25 alpha:1.0];
+}
+
+- (void)recordTouch:(UIEvent *)event window:(UIWindow *)window {
+    if (!self.overlay) return;
+    for (UITouch *t in [event touchesForWindow:window]) {
+        if (t.phase == UITouchPhaseBegan && t.view && ![t.view isDescendantOfView:self.overlay]) {
+            self.gameWindow = window;
+            self.gameView = t.view;
+            break;
         }
-        return;
     }
 }
 
-- (void)runDiag {
-    NSMutableString *o = [NSMutableString string];
-    if (!initApi()) { [self show:@"NO IL2CPP"]; return; }
-
-    void *exc = NULL;
-    void *eng = gA.invoke(gA.m_getEngine, NULL, NULL, &exc);
-    if (exc || !eng) { [self show:@"Engine=NULL (зайди в матч)"]; return; }
-
-    void *rules = fPtr(eng, "rules");
-    void *mm    = fPtr(eng, "matchModel");
-    void *ts    = fPtr(eng, "turnState");
-    void *dts   = fPtr(eng, "dummyTurnState");
-    void *phx   = fPtr(eng, "physics");
-    void *wld   = phx ? fPtr(phx, "world") : NULL;
-    void *scn   = phx ? fPtr(phx, "scene") : NULL;
-    void *uOn   = callM(eng, "get_UnitOnTurn", 0, NULL, NULL);
-
-    [o appendFormat:@"ENG:%s rules:%s dts:%s\n", clsName(eng), clsName(rules), clsName(dts)];
-    [o appendFormat:@"PMult MTV=%d RMC=%d | Ctrl=%@ MaxPull=%d (%d,%d)\n",
-        gA.pMultMtv, gA.pMultRmc, self.ctrlFound ?: @"none",
-        self.maxPullMag, self.lastPullVec.x, self.lastPullVec.y];
-
-    void *tSetup = mm ? fPtr(mm, "tableSetup") : NULL;
-    if (tSetup) {
-        [o appendFormat:@"ARENA: %@ W=%d H=%d\n",
-            sNS(callM(tSetup, "get_Key", 0, NULL, NULL)), cInt(tSetup, "get_Width"), cInt(tSetup, "get_Height")];
+- (UIView *)findUnityViewIn:(UIView *)root {
+    if ([NSStringFromClass([root class]) containsString:@"Unity"]) return root;
+    for (UIView *sub in root.subviews) {
+        UIView *f = [self findUnityViewIn:sub];
+        if (f) return f;
     }
+    return nil;
+}
 
-    // 1. Все юниты (включая sharedObstacles / гриб / объекты арены!)
-    int32_t uCnt = ts ? cInt(ts, "get_MatchUnitCount") : 0;
-    int32_t actAid = -1;
-    int16_t actUid = uOn ? cI16(uOn, "get_UnitIndex") : -1;
-    [o appendFormat:@"--- UNITS (%d) active=#%d ---\n", uCnt, actUid];
-    for (int32_t i = 0; i <= uCnt + 2 && i < 24; i++) {
-        void *a[1] = { &i };
-        void *u = callM(ts, "GetUnitAt", 1, a, NULL);
-        if (!u) continue;
-        int16_t uid = cI16(u, "get_UnitIndex");
-        int16_t pid = cI16(u, "get_PlayerIndex");
-        BOOL sh = cBool(u, "get_IsSharedUnit");
-        BOOL pl = cBool(u, "get_IsPlayable");
-        S4Vec2Int pos = cV2(u, "get_Position");
-        int32_t uid32 = uid; void *ua[1] = { &uid32 };
-        void *act = callM(ts, "GetUnitActor", 1, ua, NULL);
-        int32_t aid = act ? cInt(act, "get_ID") : -1;
-        int32_t cb  = act ? cInt(act, "get_CollisionBehaviour") : -1;
-        if (uid == actUid) actAid = aid;
-        [o appendFormat:@"#%d P%d %@ sh:%d pl:%d R:%d (%d,%d) act:%s id:%d cb:%d\n",
-            uid, pid, sNS(callM(u, "get_Key", 0, NULL, NULL)), sh, pl,
-            cInt(u, "get_Diameter")/2, pos.x, pos.y, clsName(act), aid, cb];
-    }
+- (void)autoPlayTick {
+    if (!self.autoPlay || self.busy || !initIL2API()) return;
+    void *engine = callCached(gApi.m_getEngine, NULL, NULL, NULL);
+    if (!engine) { self.lastAutoTurnID = -999; return; }
+    if (!callBool(engine, "get_IsOwnerOnTurn")) return;
+    int16_t tid = callInt16(engine, "get_TurnID");
+    if (tid == self.lastAutoTurnID) return;
+    self.lastAutoTurnID = tid;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self.autoPlay && !self.busy) [self executeMoveWithSwipe:YES];
+    });
+}
 
-    // 2. Статические и динамические акторы в Scene (покажет гриб/стены/триггеры!)
-    if (scn) {
-        void *stList = fPtr(scn, "staticActors");
-        void *dyList = fPtr(scn, "dynamicActors");
-        int32_t stN = stList ? cInt(stList, "get_Count") : 0;
-        int32_t dyN = dyList ? cInt(dyList, "get_Count") : 0;
-        [o appendFormat:@"--- SCENE static:%d dynamic:%d ---\n", stN, dyN];
-        for (int32_t i = 0; i < stN && i < 10; i++) {
-            void *ia[1] = { &i };
-            void *ac = callM(stList, "get_Item", 1, ia, NULL);
-            if (!ac) continue;
-            void *col = fPtr(ac, "collider");
-            [o appendFormat:@"ST[%d] %s id:%d cb:%d act:%d col:%s\n",
-                i, clsName(ac), cInt(ac, "get_ID"), cInt(ac, "get_CollisionBehaviour"),
-                cBool(ac, "get_IsActive"), clsName(col)];
+- (void)onTapGo   { [self executeMoveWithSwipe:YES]; }
+- (void)onTapLine { [self executeMoveWithSwipe:NO];  }
+
+- (void)executeMoveWithSwipe:(BOOL)doSwipe {
+    if (self.busy || !self.gameWindow) return;
+    self.busy = YES;
+    self.statusLbl.text = @"Сканирую 360°...";
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        S4MoveResult res = computeGodMove();
+        self.statusLbl.text = [NSString stringWithUTF8String:res.status];
+
+        if (!res.ok) {
+            self.busy = NO;
+            return;
+        }
+
+        S4Proj proj = buildProjection(res.ownerIdx, self.overlay.bounds.size);
+        [self drawResult:res proj:proj];
+
+        if (doSwipe) {
+            [self performPreciseSwipe:res proj:proj];
+        } else {
+            self.busy = NO;
+        }
+    });
+}
+
+- (void)drawResult:(S4MoveResult)res proj:(S4Proj)proj {
+    [self clearLines];
+    UIBezierPath *bp  = [UIBezierPath bezierPath];
+    UIBezierPath *abp = [UIBezierPath bezierPath];
+    UIBezierPath *ebp = [UIBezierPath bezierPath];
+    UIBezierPath *dp  = [UIBezierPath bezierPath];
+    UIBezierPath *kp  = [UIBezierPath bezierPath];
+    UIBezierPath *ap  = [UIBezierPath bezierPath];
+
+    if (res.pathLen >= 2) {
+        for (int i = 0; i < res.pathLen; i++) {
+            CGPoint pt = physToScreen(proj, res.path[i]);
+            if (i == 0) {
+                [bp moveToPoint:pt];
+                [dp appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pt.x - 5, pt.y - 5, 10, 10)]];
+            } else {
+                [bp addLineToPoint:pt];
+            }
+            if (i == res.pathLen - 1) {
+                [dp appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pt.x - 6, pt.y - 6, 12, 12)]];
+            }
         }
     }
 
-    // 3. Тест World.RunSimulation (NULL коллбэки) на разных силах!
-    if (wld && scn && uOn && actAid >= 0 && gA.object_new && gA.c_shotStart && gA.c_vec2i) {
-        int32_t testF[3] = { 10000, 50000, self.maxPullMag > 100 ? self.maxPullMag : 100000 };
-        [o appendString:@"--- RunSimulation TEST ---\n"];
-        for (int ti = 0; ti < 3; ti++) {
-            S4Vec2Int rawF = { 0, testF[ti] };
-            void *tfa[2] = { &rawF, uOn };
-            void *tfr = callM(eng, "TransformForce", 2, tfa, NULL);
-            S4Vec2Int tf = tfr ? *(S4Vec2Int *)gA.unbox(tfr) : rawF;
-
-            void *cl = callM(scn, "Clone", 0, NULL, NULL);
-            if (!cl) { [o appendString:@"Clone=NULL\n"]; break; }
-            if (!*(void **)((uint8_t *)cl + 0x70)) *(void **)((uint8_t *)cl + 0x70) = *(void **)((uint8_t *)scn + 0x70);
-
-            void *addA[1] = { cl };
-            const char *err1 = NULL, *err2 = NULL;
-            void *idR = callM(wld, "SceneAdd", 1, addA, &err1);
-            int32_t cid = idR ? *(int32_t *)gA.unbox(idR) : -1;
-
-            void *dir = gA.object_new(gA.c_vec2i);
-            void *spn = gA.object_new(gA.c_vec2i);
-            void *ssd = gA.object_new(gA.c_shotStart);
-            int32_t z = 0;
-            if (gA.m_vec2iCtor) {
-                void *va1[2] = { &tf.x, &tf.y }; gA.invoke(gA.m_vec2iCtor, dir, va1, &exc);
-                void *va2[2] = { &z, &z };       gA.invoke(gA.m_vec2iCtor, spn, va2, &exc);
-            }
-            if (gA.m_shotCtor) {
-                void *sa[3] = { dir, spn, &actAid }; gA.invoke(gA.m_shotCtor, ssd, sa, &exc);
-            }
-
-            void *idArg[1] = { &actAid };
-            void *b0 = callM(cl, "GetActor", 1, idArg, NULL);
-            S4Vec2Int p0 = b0 ? cV2(b0, "get_Position") : (S4Vec2Int){0,0};
-
-            int32_t fps = 60;
-            void *ra[6] = { &cid, &fps, ssd, NULL, NULL, NULL };
-            double t0 = nowMs();
-            void *sd = (cid >= 0) ? callM(wld, "RunSimulation", 6, ra, &err2) : NULL;
-            double dt = nowMs() - t0;
-
-            S4Vec2Int p1 = b0 ? cV2(b0, "get_Position") : (S4Vec2Int){0,0};
-            int32_t evN = 0, simN = 0;
-            if (sd) {
-                void *el = *(void **)((uint8_t *)sd + 0x18);
-                void *sl = *(void **)((uint8_t *)sd + 0x10);
-                if (el) evN = cInt(el, "get_Count");
-                if (sl) simN = cInt(sl, "get_Count");
-            }
-            [o appendFormat:@"F=%d->tf(%d,%d) %.1fms err=%s/%s ev=%d sim=%d d=%.0f\n",
-                testF[ti], tf.x, tf.y, dt, err1?:"ok", err2?:"ok", evN, simN,
-                hypot((double)(p1.x - p0.x), (double)(p1.y - p0.y))];
-
-            if (cid >= 0) { void *rem[1] = { &cid }; callM(wld, "SceneRemove", 1, rem, NULL); }
-            callM(cl, "Destroy", 0, NULL, NULL);
+    for (int s = 0; s < res.allyPathCount; s++) {
+        int n = res.allyPathLens[s];
+        if (n < 2) continue;
+        for (int i = 0; i < n; i++) {
+            CGPoint pt = physToScreen(proj, res.allyPaths[s][i]);
+            if (i == 0) [abp moveToPoint:pt]; else [abp addLineToPoint:pt];
+        }
+    }
+    for (int s = 0; s < res.enemyPathCount; s++) {
+        int n = res.enemyPathLens[s];
+        if (n < 2) continue;
+        for (int i = 0; i < n; i++) {
+            CGPoint pt = physToScreen(proj, res.enemyPaths[s][i]);
+            if (i == 0) [ebp moveToPoint:pt]; else [ebp addLineToPoint:pt];
         }
     }
 
-    [self show:o];
+    for (int i = 0; i < res.unitCount; i++) {
+        if (!res.units[i].alive) continue;
+        if (res.units[i].isEnemy && (res.hitMask[i] || res.killedMask[i])) {
+            CGPoint ep = physToScreen(proj, res.units[i].pos);
+            CGFloat r = res.killedMask[i] ? 22.0 : 16.0;
+            [kp appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(ep.x - r, ep.y - r, r * 2, r * 2)]];
+            if (res.killedMask[i]) {
+                [kp moveToPoint:CGPointMake(ep.x - 9, ep.y - 9)];
+                [kp addLineToPoint:CGPointMake(ep.x + 9, ep.y + 9)];
+                [kp moveToPoint:CGPointMake(ep.x + 9, ep.y - 9)];
+                [kp addLineToPoint:CGPointMake(ep.x - 9, ep.y + 9)];
+            }
+        } else if (res.units[i].isAlly && res.allyComboMask[i]) {
+            CGPoint pp = physToScreen(proj, res.units[i].pos);
+            [ap appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(pp.x - 19, pp.y - 19, 38, 38)]];
+        }
+    }
+
+    self.pathLayer.path      = bp.CGPath;
+    self.allyPathLayer.path  = abp.CGPath;
+    self.enemyPathLayer.path = ebp.CGPath;
+    self.dotLayer.path       = dp.CGPath;
+    self.killLayer.path      = kp.CGPath;
+    self.allyLayer.path      = ap.CGPath;
 }
 
-- (void)show:(NSString *)t {
-    self.tv.text = t;
-    self.tv.hidden = NO;
-    self.xBtn.hidden = NO;
+- (void)performPreciseSwipe:(S4MoveResult)res proj:(S4Proj)proj {
+    UIView *targetView = self.gameView ?: [self findUnityViewIn:self.gameWindow] ?: self.gameWindow.rootViewController.view;
+    if (!targetView) { self.busy = NO; return; }
+
+    // Проецируем центр арены (0,0) и точку натяжения (-cos*1250, -sin*1250) прямо через камеру Unity:
+    // при обратном проецировании игрой на плоскость арены угол совпадает до 0.05° без искажений перспективы!
+    S4Vec2Int wStart = { 0, 0 };
+    S4Vec2Int wEnd = {
+        (int32_t)llround(-cos(res.bestAngle) * 1250.0),
+        (int32_t)llround(-sin(res.bestAngle) * 1250.0)
+    };
+    CGPoint startPt = physToScreen(proj, wStart);
+    CGPoint endPt   = physToScreen(proj, wEnd);
+
+    // Если экранная длина вектора вдруг мала или выходит за безопасную зону — масштабируем РАВНОМЕРНО (угол НЕ меняется!)
+    CGRect b = self.gameWindow.bounds;
+    double vx = (double)(endPt.x - startPt.x);
+    double vy = (double)(endPt.y - startPt.y);
+    double vLen = hypot(vx, vy);
+    if (vLen < 60.0) {
+        double flip = (res.ownerIdx == 1) ? -1.0 : 1.0;
+        vx = -cos(res.bestAngle) * flip * 115.0;
+        vy =  sin(res.bestAngle) * flip * 115.0;
+        startPt = CGPointMake(b.size.width * 0.5, b.size.height * 0.50);
+    } else if (vLen > 145.0) {
+        double sc = 130.0 / vLen;
+        vx *= sc; vy *= sc;
+    }
+    endPt = CGPointMake(startPt.x + (CGFloat)vx, startPt.y + (CGFloat)vy);
+
+    S4FakeTouch *t = [S4FakeTouch new];
+    t.s4Win = self.gameWindow; t.s4View = targetView;
+    t.s4Loc = startPt; t.s4Prev = startPt;
+    t.s4Phase = UITouchPhaseBegan; t.s4Time = CACurrentMediaTime();
+
+    NSSet *set = [NSSet setWithObject:t];
+    S4FakeEvent *ev = [S4FakeEvent new];
+    ev.s4Touches = set; ev.s4Time = t.s4Time;
+
+    [targetView touchesBegan:set withEvent:ev];
+
+    __block int step = 0;
+    const int totalSteps = 14;
+    [NSTimer scheduledTimerWithTimeInterval:0.018 repeats:YES block:^(NSTimer *timer) {
+        step++;
+        CGFloat f = (CGFloat)step / (CGFloat)totalSteps;
+        t.s4Prev = t.s4Loc;
+        t.s4Loc = CGPointMake(startPt.x + (endPt.x - startPt.x) * f,
+                              startPt.y + (endPt.y - startPt.y) * f);
+        t.s4Time = CACurrentMediaTime();
+        ev.s4Time = t.s4Time;
+        if (step < totalSteps) {
+            t.s4Phase = UITouchPhaseMoved;
+            [targetView touchesMoved:set withEvent:ev];
+        } else {
+            t.s4Phase = UITouchPhaseEnded;
+            [targetView touchesEnded:set withEvent:ev];
+            [timer invalidate];
+            self.busy = NO;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self clearLines];
+            });
+        }
+    }];
 }
+
 @end
 
-static UIWindow *activeWin(void) {
-    UIWindow *fb = nil;
+static void swizzled_sendEvent(id self, SEL _cmd, UIEvent *event) {
+    if (event.type == UIEventTypeTouches) [[S4GodBot shared] recordTouch:event window:(UIWindow *)self];
+    ((void (*)(id, SEL, UIEvent *))gOrigSendEvent)(self, _cmd, event);
+}
+
+static UIWindow *getActiveWindow(void) {
+    UIWindow *fallback = nil;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+        UIWindowScene *ws = (UIWindowScene *)s;
+        for (UIWindow *w in ws.windows) {
             if (w.isKeyWindow) return w;
-            if (!fb) fb = w;
+            if (!fallback) fallback = w;
         }
     }
-    return fb;
+    return fallback;
 }
 
 __attribute__((constructor))
-static void initDiag(void) {
+static void initS4GodBot(void) {
+    Method m = class_getInstanceMethod([UIWindow class], @selector(sendEvent:));
+    if (m) gOrigSendEvent = method_setImplementation(m, (IMP)swizzled_sendEvent);
     dispatch_async(dispatch_get_main_queue(), ^{
-        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
-            UIWindow *w = activeWin();
-            if (w) { [[S4Diag shared] attach:w]; [t invalidate]; }
+        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+            UIWindow *w = getActiveWindow();
+            if (w) { [[S4GodBot shared] attachToWindow:w]; [timer invalidate]; }
         }];
     });
 }
