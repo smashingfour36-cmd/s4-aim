@@ -11,69 +11,153 @@ permissions:
 
 jobs:
   dump:
-    runs-on: windows-latest
+    runs-on: macos-latest
     steps:
-      - name: Setup .NET 6
-        uses: actions/setup-dotnet@v4
-        continue-on-error: true
-        with:
-          dotnet-version: '6.0.x'
-
       - name: Download files from Release v1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path work, input | Out-Null
+          mkdir -p work input out
           gh release download v1 --repo "${{ github.repository }}" --dir work
-          if ($LASTEXITCODE -ne 0) { Write-Error "Не удалось скачать релиз v1"; exit 1 }
-          Get-ChildItem work -Filter *.zip | ForEach-Object {
-            Expand-Archive -Path $_.FullName -DestinationPath work -Force
-          }
-          $bin = Get-ChildItem work -Recurse -File | Where-Object { $_.Name -eq "UnityFramework" -and $_.FullName -notmatch "__MACOSX" } | Sort-Object Length -Descending | Select-Object -First 1
-          $meta = Get-ChildItem work -Recurse -File | Where-Object { $_.Name -eq "global-metadata.dat" -and $_.FullName -notmatch "__MACOSX" } | Sort-Object Length -Descending | Select-Object -First 1
-          if (-not $bin -or -not $meta) {
-            Write-Host "Файлы внутри архива:"
-            Get-ChildItem work -Recurse -File | Select-Object FullName, Length
-            Write-Error "Не найден UnityFramework или global-metadata.dat"
-            exit 1
-          }
-          Copy-Item $bin.FullName -Destination input\UnityFramework -Force
-          Copy-Item $meta.FullName -Destination input\global-metadata.dat -Force
-          Write-Host "OK: UnityFramework=$($bin.Length) B, metadata=$($meta.Length) B"
+          for z in work/*.zip; do
+            unzip -o "$z" -d work >/dev/null 2>&1 || true
+          done
 
-      - name: Download and run Il2CppDumper
+      - name: Analyze UnityFramework and Metadata v39
+        shell: python3 {0}
+        run: |
+          import os, re, shutil, struct, subprocess
+
+          def find_largest(name):
+              found = []
+              for root, _, files in os.walk("work"):
+                  if "__MACOSX" in root:
+                      continue
+                  for fn in files:
+                      if fn == name:
+                          p = os.path.join(root, fn)
+                          found.append((os.path.getsize(p), p))
+              found.sort(reverse=True)
+              return found[0][1] if found else None
+
+          bin_path = find_largest("UnityFramework")
+          meta_path = find_largest("global-metadata.dat")
+          if not bin_path or not meta_path:
+              raise SystemExit("Не найден UnityFramework или global-metadata.dat")
+
+          shutil.copy2(bin_path, "input/UnityFramework")
+          shutil.copy2(meta_path, "input/global-metadata.dat")
+
+          with open("input/UnityFramework", "rb") as f:
+              bin_data = f.read()
+          with open("input/global-metadata.dat", "rb") as f:
+              meta_data = f.read()
+
+          file_out = subprocess.run(["file", "input/UnityFramework"], capture_output=True, text=True).stdout.strip()
+          nm_res = subprocess.run(["nm", "-gU", "input/UnityFramework"], capture_output=True, text=True)
+          nm_lines = [ln for ln in nm_res.stdout.splitlines() if ln.strip()]
+          il2cpp_syms = [ln for ln in nm_lines if "il2cpp" in ln.lower()]
+
+          u_vers = sorted(set(m.decode() for m in re.findall(rb'(?:202[0-9]|6000)\.[0-9]+\.[0-9]+[a-z][0-9]+', bin_data)))
+          vals = struct.unpack_from("<32I", meta_data, 0)
+
+          with open("out/unity_info.txt", "w", encoding="utf-8") as out:
+              out.write(f"FILE: {file_out}\n")
+              out.write(f"UnityFramework size: {len(bin_data)}\n")
+              out.write(f"global-metadata.dat size: {len(meta_data)}\n")
+              out.write(f"Unity versions found: {u_vers[:10]}\n")
+              out.write(f"Total exported symbols (nm -gU): {len(nm_lines)}\n")
+              out.write(f"IL2CPP exported symbols: {len(il2cpp_syms)}\n")
+              for s in il2cpp_syms[:120]:
+                  out.write("  " + s + "\n")
+              out.write("\nMETADATA HEADER (first 32 uint32):\n")
+              for i in range(0, 32, 2):
+                  out.write(f"  [{i:02d}] 0x{vals[i]:08X} ({vals[i]})   [{i+1:02d}] 0x{vals[i+1]:08X} ({vals[i+1]})\n")
+
+          # Extract readable identifiers from global-metadata.dat
+          str_off, str_sz = vals[6], vals[7]
+          if 0 < str_off < len(meta_data) and 0 < str_sz and str_off + str_sz <= len(meta_data):
+              raw_names = meta_data[str_off:str_off + str_sz].split(b"\x00")
+              names = [s.decode("utf-8", errors="ignore") for s in raw_names if 3 <= len(s) <= 80]
+          else:
+              names = [m.decode("ascii", errors="ignore") for m in re.findall(rb'[A-Za-z_][A-Za-z0-9_]{3,60}', meta_data)]
+
+          kws = (
+              "hero", "unit", "arena", "match", "battle", "turn", "aim", "shot", "shoot",
+              "physics", "body", "circle", "wall", "bounce", "collider", "rigid",
+              "health", "damage", "mass", "weight", "radius", "speed", "velocity",
+              "ability", "skill", "enchant", "team", "player", "gameplay", "board", "smash"
+          )
+          matched = sorted(set(n for n in names if any(k in n.lower() for k in kws)))
+          with open("out/metadata_filtered.txt", "w", encoding="utf-8") as out:
+              out.write(f"Total strings: {len(names)}, Matched: {len(matched)}\n")
+              for n in matched[:6000]:
+                  out.write(n + "\n")
+
+          print(f"OK! Unity={u_vers[:2]}, il2cpp_exports={len(il2cpp_syms)}, matched_strings={len(matched)}")
+
+      - name: Try Cpp2IL (optional)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DOTNET_ROLL_FORWARD: Major
-        shell: pwsh
+        shell: python3 {0}
+        continue-on-error: true
         run: |
-          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "GitHubActions" }
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest" -Headers $headers
-          $asset = $rel.assets | Where-Object { $_.name -match "^Il2CppDumper-v.*\.zip$" } | Select-Object -First 1
-          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match "\.zip$" } | Select-Object -First 1 }
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile dumper.zip
-          Expand-Archive -Path dumper.zip -DestinationPath dumper -Force
-          $exe = Get-ChildItem dumper -Recurse -Filter "Il2CppDumper.exe" | Select-Object -First 1
-          $cfgPath = Join-Path $exe.DirectoryName "config.json"
-          if (Test-Path $cfgPath) {
-            $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
-            $cfg.RequireAnyKey = $false
-            $cfg | ConvertTo-Json | Set-Content $cfgPath
-          }
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          "1" | & $exe.FullName input\UnityFramework input\global-metadata.dat out
-          if ((Test-Path "dump.cs") -and -not (Test-Path "out\dump.cs")) {
-            Move-Item dump.cs out\dump.cs -Force
-          }
-          if (-not (Test-Path "out\dump.cs")) {
-            Write-Error "dump.cs не создан — возможно, global-metadata.dat зашифрован."
-            exit 1
-          }
-          Write-Host "SUCCESS! dump.cs size: $((Get-Item out\dump.cs).Length) bytes"
+          import json, os, re, stat, subprocess, urllib.request, zipfile
 
-      - name: Upload dump.cs
+          log = []
+          try:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/SamboyCoding/Cpp2IL/releases",
+                  headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "User-Agent": "GitHubActions"}
+              )
+              rels = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+              url, name = None, None
+              for r in rels[:6]:
+                  for a in r.get("assets", []):
+                      n = a["name"].lower()
+                      if ("osx" in n or "macos" in n) and not n.endswith(".pdb"):
+                          url, name = a["browser_download_url"], a["name"]
+                          break
+                  if url:
+                      break
+              log.append(f"Asset: {name} -> {url}")
+              if url:
+                  urllib.request.urlretrieve(url, "cpp2il_dl")
+                  exe = "cpp2il_dl"
+                  if name.endswith(".zip"):
+                      with zipfile.ZipFile("cpp2il_dl") as zf:
+                          zf.extractall("cpp2il_dir")
+                      for root, _, files in os.walk("cpp2il_dir"):
+                          for fn in files:
+                              if fn.lower().startswith("cpp2il"):
+                                  exe = os.path.join(root, fn)
+                                  break
+                  os.chmod(exe, os.stat(exe).st_mode | stat.S_IEXEC)
+                  with open("out/unity_info.txt") as f:
+                      m = re.search(r'(?:202[0-9]|6000)\.[0-9]+\.[0-9]+', f.read())
+                  u_ver = m.group(0) if m else "6000.0.0"
+                  os.makedirs("out/cpp2il", exist_ok=True)
+                  cmd = [
+                      f"./{exe}" if not exe.startswith("/") else exe,
+                      "--game-path=input",
+                      "--force-binary-path=input/UnityFramework",
+                      "--force-metadata-path=input/global-metadata.dat",
+                      f"--force-unity-version={u_ver}",
+                      "--output-to=out/cpp2il",
+                  ]
+                  res = subprocess.run(cmd, capture_output=True, text=True)
+                  log.append(f"CMD: {' '.join(cmd)}")
+                  log.append(f"RC: {res.returncode}")
+                  log.append(res.stdout[-4000:])
+                  log.append(res.stderr[-4000:])
+          except Exception as e:
+              log.append(f"Exception: {e}")
+
+          with open("out/cpp2il_log.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(log))
+
+      - name: Upload S4-Info
         uses: actions/upload-artifact@v4
         with:
-          name: S4-Dump
-          path: out/dump.cs
+          name: S4-Info
+          path: out/
